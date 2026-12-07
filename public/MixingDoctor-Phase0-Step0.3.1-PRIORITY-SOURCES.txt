@@ -1,0 +1,2544 @@
+================================================================================
+MIXING DOCTOR — PHASE 0 STEP 0.3.1 — FICHIERS SOURCES PRIORITAIRES
+================================================================================
+
+================================================================================
+[1. RuntimeLifecycle.hpp] MixingDoctor/core/include/md/RuntimeLifecycle.hpp (30 lines)
+================================================================================
+#pragma once
+
+#include <cstdint>
+
+namespace md {
+
+/**
+ * Explicit IPC/worker lifecycle states shared by TrackRuntime and MasterRuntime.
+ * Transitions are serialized under each runtime's non-realtime lifecycleMutex_.
+ */
+enum class IpcLifecycleState : uint8_t {
+    Stopped = 0,
+    Starting,
+    Running,
+    Stopping
+};
+
+/**
+ * Explicit audio-tap lifecycle states shared by TrackRuntime and MasterRuntime.
+ * Independent from IpcLifecycleState so prepare/release and start/stop are
+ * safely composable in any host call order.
+ */
+enum class AudioLifecycleState : uint8_t {
+    Released = 0,
+    Preparing,
+    Prepared,
+    Releasing
+};
+
+} // namespace md
+
+================================================================================
+[2a. TrackRuntime.hpp] MixingDoctor/core/include/md/TrackRuntime.hpp (179 lines)
+================================================================================
+#pragma once
+
+#include "md/BasicAnalyzer.hpp"
+#include "md/ITelemetryTransport.hpp"
+#include "md/Protocol.hpp"
+#include "md/RuntimeLifecycle.hpp"
+#include "md/SpscAudioRingBuffer.hpp"
+#include "md/UdsTransport.hpp"
+#include "md/Uuid.hpp"
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace md {
+
+struct TrackUiSnapshot {
+    ClientConnectionState connectionState = ClientConnectionState::Disconnected;
+    std::string resolvedSocketPath;
+    std::string runtimeIdHex;
+    std::string persistentUidHex;
+    std::string persistentUidFull;
+    std::string displayName;
+    uint32_t colourArgb = 0xFF808080u;
+    uint32_t hostPid = 0;
+    uint32_t serverPid = 0;
+    uint32_t sampleRate = 48000;
+    uint16_t numChannels = 2;
+    uint16_t sessionGroupId = 1;
+    uint16_t masterConnectedTrackCount = 0;
+    std::array<float, 2> rmsDb{-120.0f, -120.0f};
+    std::array<float, 2> peakDb{-120.0f, -120.0f};
+    bool isSilent = true;
+    bool isBypassed = false;
+    bool isPlaying = false;
+    bool sessionConflict = false;
+    uint64_t droppedAudioSamples = 0;
+    uint64_t txFeatureFrames = 0;
+    uint64_t droppedTxPackets = 0;
+    uint64_t uidReassignedCount = 0;
+};
+
+/**
+ * Non-JUCE runtime engine for MIXING DOCTOR TRACK.
+ *
+ * Threading contract:
+ *  - tapAudioFloat() / tapAudioDouble() are strictly wait-free, lock-free, and
+ *    heap-allocation-free for the real-time audio callback. They NEVER acquire
+ *    any mutex, join any thread, perform socket/file I/O, allocate memory, or
+ *    mutate the caller's audio buffers.
+ *  - prepare() / release() / start() / stop() / setSessionGroup() are
+ *    non-realtime lifecycle methods serialized under lifecycleMutex_.
+ *    Audio preparation (AudioLifecycleState) and IPC/worker execution
+ *    (IpcLifecycleState) are completely independent and safe in any ordering.
+ *  - ring_ and analyzer_ reset/reallocation occur ONLY after:
+ *      1) audioGate_ enabled bit is cleared and in-flight RT tap count reaches 0, AND
+ *      2) dspMutex_ is held so the worker consumer is guaranteed inactive.
+ */
+class TrackRuntime {
+public:
+    TrackRuntime();
+    ~TrackRuntime();
+
+    TrackRuntime(const TrackRuntime&) = delete;
+    TrackRuntime& operator=(const TrackRuntime&) = delete;
+
+    void start(uint16_t sessionGroupId = 1, const std::string& overrideSocketDir = {});
+    void stop() noexcept;
+
+    void prepare(double sampleRate, std::size_t numChannels, std::size_t maxBlockSize);
+    void release() noexcept;
+
+    void setSessionGroup(uint16_t sessionGroupId);
+    void setTrackMetadata(const std::string& name,
+                          bool hasName,
+                          uint32_t colourArgb,
+                          bool hasColour);
+    void setPersistentTrackUid(const Uuid& uid);
+    void setManualRole(uint16_t role) noexcept;
+
+    [[nodiscard]] Uuid runtimeInstanceId() const noexcept { return runtimeInstanceId_; }
+    [[nodiscard]] Uuid persistentTrackUid() const;
+    [[nodiscard]] uint16_t sessionGroupId() const noexcept;
+    [[nodiscard]] IpcLifecycleState ipcState() const noexcept;
+    [[nodiscard]] AudioLifecycleState audioState() const noexcept;
+    [[nodiscard]] bool hasPendingMetadata() const;
+    [[nodiscard]] bool consumeUidReassignedFlag() noexcept;
+    [[nodiscard]] TrackUiSnapshot snapshot() const;
+
+    // Real-time audio thread entry points (wait-free, zero allocations, read-only on audio pointers)
+    void tapAudioFloat(const float* const* channelPtrs,
+                       std::size_t numChannels,
+                       std::size_t numSamples,
+                       const PlayheadSnapshot& playhead,
+                       bool isBypassed) noexcept;
+
+    void tapAudioDouble(const double* const* channelPtrs,
+                        std::size_t numChannels,
+                        std::size_t numSamples,
+                        const PlayheadSnapshot& playhead,
+                        bool isBypassed) noexcept;
+
+private:
+    static constexpr uint64_t kAudioEnabledBit = uint64_t{1} << 63;
+    static constexpr uint64_t kAudioInFlightMask = kAudioEnabledBit - 1u;
+
+    static_assert(std::atomic<uint64_t>::is_always_lock_free,
+                  "TrackRuntime audioGate_ requires lock-free std::atomic<uint64_t>");
+
+    void startLocked(uint16_t sessionGroupId, const std::string& overrideSocketDir);
+    void stopLocked() noexcept;
+    void releaseLocked() noexcept;
+    void disableAudioGateAndWaitForProducers() noexcept;
+
+    void startWorker();
+    void stopWorker() noexcept;
+    void workerLoop();
+    void sendRegistration();
+    void sendMetadataUpdate();
+    void sendHeartbeat(uint64_t nowNs);
+    void handleServerPacket(const RawPacket& pkt);
+    void updateSnapshotFromResult(const AnalysisResult& res, const PlayheadSnapshot& ph);
+
+    const Uuid runtimeInstanceId_;
+    const uint32_t hostPid_;
+
+    mutable std::mutex lifecycleMutex_;
+    mutable std::mutex dspMutex_;
+    mutable std::mutex metaMutex_;
+    Uuid persistentTrackUid_;
+    std::string trackName_;
+    uint32_t colourArgb_ = 0xFF5A6578u;
+    bool hasHostName_ = false;
+    bool hasHostColour_ = false;
+    bool metadataDirty_ = false;
+    bool registrationPending_ = false;
+    uint64_t metadataGeneration_ = 0;
+    std::string overrideSocketDir_;
+
+    std::atomic<uint16_t> sessionGroupId_{1};
+    std::atomic<uint16_t> manualRole_{0};
+    std::atomic<IpcLifecycleState> ipcState_{IpcLifecycleState::Stopped};
+    std::atomic<AudioLifecycleState> audioState_{AudioLifecycleState::Released};
+    std::atomic<uint64_t> audioGate_{0};
+    std::atomic<bool> isBypassed_{false};
+    std::atomic<bool> uidReassignedNotifyHost_{false};
+    std::atomic<bool> sessionConflict_{false};
+
+    std::atomic<uint32_t> serverPid_{0};
+    std::atomic<uint16_t> masterTrackCount_{0};
+    std::atomic<uint64_t> txFeatureFrames_{0};
+    std::atomic<uint64_t> uidReassignedCount_{0};
+
+    double sampleRate_ = 48000.0;
+    std::size_t numChannels_ = 2;
+    SpscAudioRingBuffer ring_;
+    BasicAnalyzer analyzer_;
+    std::vector<float> drainL_;
+    std::vector<float> drainR_;
+
+    UdsClient client_;
+
+    std::mutex workerLifecycleMutex_;
+    std::condition_variable workerCv_;
+    bool workerStop_ = false;
+    bool workerRunning_ = false;
+    std::thread worker_;
+
+    mutable std::mutex snapshotMutex_;
+    TrackUiSnapshot cachedSnapshot_{};
+};
+
+} // namespace md
+
+================================================================================
+[2b. TrackRuntime.cpp] MixingDoctor/core/src/TrackRuntime.cpp (735 lines)
+================================================================================
+#include "md/TrackRuntime.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <unistd.h>
+
+namespace md {
+
+namespace {
+
+constexpr std::size_t kDoubleChunkFrames = 512;
+constexpr std::size_t kDrainChunkFrames = 2048;
+constexpr int kWorkerTickMs = 15;
+constexpr auto kFeatureInterval = std::chrono::milliseconds(66);
+constexpr auto kHeartbeatInterval = std::chrono::milliseconds(500);
+
+uint64_t steadyNowNs() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+struct AudioGateScope {
+    std::atomic<uint64_t>& gate;
+    ~AudioGateScope() noexcept { gate.fetch_sub(1u, std::memory_order_release); }
+};
+
+} // namespace
+
+TrackRuntime::TrackRuntime()
+    : runtimeInstanceId_(Uuid::generateV4()),
+      hostPid_(static_cast<uint32_t>(::getpid())),
+      persistentTrackUid_(Uuid::generateV4()) {
+    drainL_.assign(kDrainChunkFrames, 0.0f);
+    drainR_.assign(kDrainChunkFrames, 0.0f);
+    ring_.allocate(2, 32768);
+    analyzer_.prepare(48000.0, 2, 2048);
+
+    client_.setReconnectBackoffMs(500);
+    client_.setCallbacks(
+        [this](const RawPacket& pkt) { handleServerPacket(pkt); },
+        [this](ClientConnectionState st) {
+            if (st == ClientConnectionState::Connected) {
+                sessionConflict_.store(false, std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> lock(metaMutex_);
+                    registrationPending_ = true;
+                }
+                sendRegistration();
+            } else if (st == ClientConnectionState::Disconnected ||
+                       st == ClientConnectionState::Reconnecting) {
+                serverPid_.store(0, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lock(metaMutex_);
+                registrationPending_ = false;
+            }
+            {
+                std::lock_guard<std::mutex> lock(snapshotMutex_);
+                cachedSnapshot_.connectionState = st;
+                cachedSnapshot_.resolvedSocketPath = client_.resolvedSocketPath();
+            }
+        });
+
+    std::lock_guard<std::mutex> lock(snapshotMutex_);
+    cachedSnapshot_.runtimeIdHex = runtimeInstanceId_.toShortHex(8);
+    cachedSnapshot_.persistentUidHex = persistentTrackUid_.toShortHex(8);
+    cachedSnapshot_.persistentUidFull = persistentTrackUid_.toString();
+    cachedSnapshot_.displayName = "Track " + cachedSnapshot_.persistentUidHex;
+    cachedSnapshot_.hostPid = hostPid_;
+}
+
+TrackRuntime::~TrackRuntime() {
+    release();
+    stop();
+}
+
+void TrackRuntime::start(uint16_t sessionGroupId, const std::string& overrideSocketDir) {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+    startLocked(sessionGroupId, overrideSocketDir);
+}
+
+void TrackRuntime::startLocked(uint16_t sessionGroupId, const std::string& overrideSocketDir) {
+    stopLocked();
+
+    ipcState_.store(IpcLifecycleState::Starting, std::memory_order_release);
+
+    const uint16_t clampedGroup = std::clamp<uint16_t>(sessionGroupId, 1, 4);
+    sessionGroupId_.store(clampedGroup, std::memory_order_release);
+
+    std::string dirCopy;
+    {
+        std::lock_guard<std::mutex> lock(metaMutex_);
+        overrideSocketDir_ = overrideSocketDir;
+        dirCopy = overrideSocketDir_;
+    }
+
+    client_.start(clampedGroup, dirCopy);
+    startWorker();
+    ipcState_.store(IpcLifecycleState::Running, std::memory_order_release);
+
+    std::lock_guard<std::mutex> lock(snapshotMutex_);
+    cachedSnapshot_.sessionGroupId = clampedGroup;
+    cachedSnapshot_.resolvedSocketPath = client_.resolvedSocketPath();
+}
+
+void TrackRuntime::stop() noexcept {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+    stopLocked();
+}
+
+void TrackRuntime::stopLocked() noexcept {
+    const IpcLifecycleState cur = ipcState_.load(std::memory_order_acquire);
+    if (cur == IpcLifecycleState::Stopped) {
+        return;
+    }
+
+    ipcState_.store(IpcLifecycleState::Stopping, std::memory_order_release);
+    stopWorker();
+
+    if (client_.connectionState() == ClientConnectionState::Connected) {
+        protocol::HeartbeatPayloadV1 disc{};
+        runtimeInstanceId_.copyTo(disc.runtimeInstanceId);
+        disc.steadyTimestampNs = steadyNowNs();
+        if (client_.sendPacket(protocol::MessageType::Disconnect, &disc, sizeof(disc))) {
+            (void)client_.waitUntilTxDrained(25);
+        }
+    }
+
+    client_.stop();
+    serverPid_.store(0, std::memory_order_relaxed);
+    masterTrackCount_.store(0, std::memory_order_relaxed);
+    sessionConflict_.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(metaMutex_);
+        registrationPending_ = false;
+    }
+    ipcState_.store(IpcLifecycleState::Stopped, std::memory_order_release);
+}
+
+void TrackRuntime::disableAudioGateAndWaitForProducers() noexcept {
+    audioGate_.fetch_and(~kAudioEnabledBit, std::memory_order_acq_rel);
+    while ((audioGate_.load(std::memory_order_acquire) & kAudioInFlightMask) != 0u) {
+        std::this_thread::yield();
+    }
+}
+
+void TrackRuntime::prepare(double sampleRate, std::size_t numChannels, std::size_t maxBlockSize) {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+
+    disableAudioGateAndWaitForProducers();
+    audioState_.store(AudioLifecycleState::Preparing, std::memory_order_release);
+
+    const double safeRate = (sampleRate > 1000.0) ? sampleRate : 48000.0;
+    const std::size_t safeCh = std::clamp<std::size_t>(numChannels, 1, 2);
+    const std::size_t minFrames =
+        std::max<std::size_t>(static_cast<std::size_t>(safeRate * 2.0),
+                              std::max<std::size_t>(maxBlockSize * 8u, 16384u));
+
+    {
+        std::lock_guard<std::mutex> dspLock(dspMutex_);
+        sampleRate_ = safeRate;
+        numChannels_ = safeCh;
+        ring_.allocate(safeCh, minFrames);
+        analyzer_.prepare(safeRate, safeCh, 2048);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(snapshotMutex_);
+        cachedSnapshot_.sampleRate = static_cast<uint32_t>(safeRate + 0.5);
+        cachedSnapshot_.numChannels = static_cast<uint16_t>(safeCh);
+    }
+
+    audioState_.store(AudioLifecycleState::Prepared, std::memory_order_release);
+    audioGate_.fetch_or(kAudioEnabledBit, std::memory_order_release);
+
+    if (ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running) {
+        if (client_.connectionState() == ClientConnectionState::Connected) {
+            {
+                std::lock_guard<std::mutex> lock(metaMutex_);
+                registrationPending_ = true;
+            }
+            sendRegistration();
+        }
+        workerCv_.notify_all();
+    }
+}
+
+void TrackRuntime::release() noexcept {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+    releaseLocked();
+}
+
+void TrackRuntime::releaseLocked() noexcept {
+    if (audioState_.load(std::memory_order_acquire) == AudioLifecycleState::Released) {
+        return;
+    }
+
+    audioState_.store(AudioLifecycleState::Releasing, std::memory_order_release);
+    disableAudioGateAndWaitForProducers();
+
+    {
+        std::lock_guard<std::mutex> dspLock(dspMutex_);
+        ring_.reset();
+        analyzer_.reset();
+    }
+
+    audioState_.store(AudioLifecycleState::Released, std::memory_order_release);
+}
+
+void TrackRuntime::setSessionGroup(uint16_t sessionGroupId) {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+    const uint16_t clamped = std::clamp<uint16_t>(sessionGroupId, 1, 4);
+    if (clamped == sessionGroupId_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::string dirCopy;
+    {
+        std::lock_guard<std::mutex> lock(metaMutex_);
+        dirCopy = overrideSocketDir_;
+    }
+
+    sessionGroupId_.store(clamped, std::memory_order_release);
+    if (ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running) {
+        client_.stop();
+        serverPid_.store(0, std::memory_order_relaxed);
+        masterTrackCount_.store(0, std::memory_order_relaxed);
+        sessionConflict_.store(false, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(metaMutex_);
+            registrationPending_ = false;
+        }
+        client_.start(clamped, dirCopy);
+    }
+
+    std::lock_guard<std::mutex> lock(snapshotMutex_);
+    cachedSnapshot_.sessionGroupId = clamped;
+    cachedSnapshot_.resolvedSocketPath = client_.resolvedSocketPath();
+}
+
+void TrackRuntime::setTrackMetadata(const std::string& name,
+                                    bool hasName,
+                                    uint32_t colourArgb,
+                                    bool hasColour) {
+    std::string effectiveName;
+    {
+        std::lock_guard<std::mutex> lock(metaMutex_);
+        const uint32_t nextColour = hasColour ? colourArgb : 0xFF5A6578u;
+        const bool changed = (trackName_ != name) || (hasHostName_ != hasName) ||
+                             (colourArgb_ != nextColour) || (hasHostColour_ != hasColour);
+        if (!changed) {
+            return;
+        }
+        trackName_ = name;
+        hasHostName_ = hasName;
+        colourArgb_ = nextColour;
+        hasHostColour_ = hasColour;
+        ++metadataGeneration_;
+        metadataDirty_ = true;
+        effectiveName = (hasHostName_ && !trackName_.empty())
+                            ? trackName_
+                            : ("Track " + persistentTrackUid_.toShortHex(8));
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(snapshotMutex_);
+        cachedSnapshot_.displayName = effectiveName;
+        cachedSnapshot_.colourArgb = hasColour ? colourArgb : 0xFF5A6578u;
+    }
+
+    if (ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running &&
+        client_.connectionState() == ClientConnectionState::Connected) {
+        sendMetadataUpdate();
+    }
+}
+
+void TrackRuntime::setPersistentTrackUid(const Uuid& uid) {
+    if (uid.isNull()) {
+        return;
+    }
+
+    std::string effectiveName;
+    {
+        std::lock_guard<std::mutex> lock(metaMutex_);
+        if (persistentTrackUid_ == uid) {
+            return;
+        }
+        persistentTrackUid_ = uid;
+        ++metadataGeneration_;
+        metadataDirty_ = true;
+        effectiveName = (hasHostName_ && !trackName_.empty())
+                            ? trackName_
+                            : ("Track " + persistentTrackUid_.toShortHex(8));
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(snapshotMutex_);
+        cachedSnapshot_.persistentUidHex = uid.toShortHex(8);
+        cachedSnapshot_.persistentUidFull = uid.toString();
+        cachedSnapshot_.displayName = effectiveName;
+    }
+
+    if (ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running &&
+        client_.connectionState() == ClientConnectionState::Connected) {
+        {
+            std::lock_guard<std::mutex> lock(metaMutex_);
+            registrationPending_ = true;
+        }
+        sendRegistration();
+    }
+}
+
+void TrackRuntime::setManualRole(uint16_t role) noexcept {
+    manualRole_.store(role, std::memory_order_release);
+}
+
+Uuid TrackRuntime::persistentTrackUid() const {
+    std::lock_guard<std::mutex> lock(metaMutex_);
+    return persistentTrackUid_;
+}
+
+uint16_t TrackRuntime::sessionGroupId() const noexcept {
+    return sessionGroupId_.load(std::memory_order_acquire);
+}
+
+IpcLifecycleState TrackRuntime::ipcState() const noexcept {
+    return ipcState_.load(std::memory_order_acquire);
+}
+
+AudioLifecycleState TrackRuntime::audioState() const noexcept {
+    return audioState_.load(std::memory_order_acquire);
+}
+
+bool TrackRuntime::hasPendingMetadata() const {
+    std::lock_guard<std::mutex> lock(metaMutex_);
+    return metadataDirty_ || registrationPending_;
+}
+
+bool TrackRuntime::consumeUidReassignedFlag() noexcept {
+    return uidReassignedNotifyHost_.exchange(false, std::memory_order_acq_rel);
+}
+
+TrackUiSnapshot TrackRuntime::snapshot() const {
+    std::lock_guard<std::mutex> lock(snapshotMutex_);
+    TrackUiSnapshot copy = cachedSnapshot_;
+    copy.connectionState = client_.connectionState();
+    copy.resolvedSocketPath = client_.resolvedSocketPath();
+    copy.droppedAudioSamples = ring_.droppedSamples();
+    copy.txFeatureFrames = txFeatureFrames_.load(std::memory_order_relaxed);
+    copy.droppedTxPackets = client_.droppedTxPackets();
+    copy.uidReassignedCount = uidReassignedCount_.load(std::memory_order_relaxed);
+    copy.serverPid = serverPid_.load(std::memory_order_relaxed);
+    copy.masterConnectedTrackCount = masterTrackCount_.load(std::memory_order_relaxed);
+    copy.sessionConflict = sessionConflict_.load(std::memory_order_relaxed);
+    copy.isBypassed = isBypassed_.load(std::memory_order_relaxed);
+    return copy;
+}
+
+void TrackRuntime::tapAudioFloat(const float* const* channelPtrs,
+                                 std::size_t numChannels,
+                                 std::size_t numSamples,
+                                 const PlayheadSnapshot& playhead,
+                                 bool isBypassed) noexcept {
+    isBypassed_.store(isBypassed, std::memory_order_relaxed);
+    if ((audioGate_.load(std::memory_order_acquire) & kAudioEnabledBit) == 0u) {
+        return;
+    }
+
+    const uint64_t prev = audioGate_.fetch_add(1u, std::memory_order_acquire);
+    AudioGateScope scope{audioGate_};
+    if ((prev & kAudioEnabledBit) == 0u) {
+        return;
+    }
+
+    (void)ring_.pushBlock(channelPtrs, numChannels, numSamples, playhead);
+}
+
+void TrackRuntime::tapAudioDouble(const double* const* channelPtrs,
+                                  std::size_t numChannels,
+                                  std::size_t numSamples,
+                                  const PlayheadSnapshot& playhead,
+                                  bool isBypassed) noexcept {
+    isBypassed_.store(isBypassed, std::memory_order_relaxed);
+    if ((audioGate_.load(std::memory_order_acquire) & kAudioEnabledBit) == 0u) {
+        return;
+    }
+
+    const uint64_t prev = audioGate_.fetch_add(1u, std::memory_order_acquire);
+    AudioGateScope scope{audioGate_};
+    if ((prev & kAudioEnabledBit) == 0u) {
+        return;
+    }
+
+    if (numSamples == 0) {
+        (void)ring_.pushBlock(nullptr, 0, 0, playhead);
+        return;
+    }
+    if (channelPtrs == nullptr || numChannels == 0) {
+        return;
+    }
+
+    std::array<float, kDoubleChunkFrames> tmpL{};
+    std::array<float, kDoubleChunkFrames> tmpR{};
+    const std::size_t safeCh = std::min<std::size_t>(numChannels, 2);
+
+    std::size_t offset = 0;
+    while (offset < numSamples) {
+        const std::size_t chunk = std::min<std::size_t>(numSamples - offset, kDoubleChunkFrames);
+        const double* srcL = channelPtrs[0];
+        if (srcL != nullptr) {
+            for (std::size_t i = 0; i < chunk; ++i) {
+                tmpL[i] = static_cast<float>(srcL[offset + i]);
+            }
+        } else {
+            tmpL.fill(0.0f);
+        }
+
+        const float* ptrs[2] = {tmpL.data(), nullptr};
+        if (safeCh > 1) {
+            const double* srcR = channelPtrs[1];
+            if (srcR != nullptr) {
+                for (std::size_t i = 0; i < chunk; ++i) {
+                    tmpR[i] = static_cast<float>(srcR[offset + i]);
+                }
+            } else {
+                tmpR.fill(0.0f);
+            }
+            ptrs[1] = tmpR.data();
+        }
+
+        (void)ring_.pushBlock(ptrs, safeCh, chunk, playhead);
+        offset += chunk;
+    }
+}
+
+void TrackRuntime::startWorker() {
+    std::lock_guard<std::mutex> lock(workerLifecycleMutex_);
+    if (workerRunning_) {
+        return;
+    }
+    workerStop_ = false;
+    workerRunning_ = true;
+    worker_ = std::thread(&TrackRuntime::workerLoop, this);
+}
+
+void TrackRuntime::stopWorker() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(workerLifecycleMutex_);
+        if (!workerRunning_) {
+            return;
+        }
+        workerStop_ = true;
+    }
+    workerCv_.notify_all();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    std::lock_guard<std::mutex> lock(workerLifecycleMutex_);
+    workerRunning_ = false;
+}
+
+void TrackRuntime::workerLoop() {
+    float* drainPtrs[2] = {drainL_.data(), drainR_.data()};
+    auto lastFeatureAt = std::chrono::steady_clock::now();
+    auto lastHeartbeatAt = std::chrono::steady_clock::now();
+
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(workerLifecycleMutex_);
+            workerCv_.wait_for(lock, std::chrono::milliseconds(kWorkerTickMs), [this] {
+                return workerStop_;
+            });
+            if (workerStop_) {
+                break;
+            }
+        }
+
+        if (client_.connectionState() == ClientConnectionState::Connected) {
+            bool needReg = false;
+            bool needMeta = false;
+            {
+                std::lock_guard<std::mutex> lock(metaMutex_);
+                needReg = registrationPending_;
+                needMeta = metadataDirty_;
+            }
+            if (needReg) {
+                sendRegistration();
+            } else if (needMeta) {
+                sendMetadataUpdate();
+            }
+        }
+
+        if (audioState_.load(std::memory_order_acquire) != AudioLifecycleState::Prepared) {
+            const auto now = std::chrono::steady_clock::now();
+            if (client_.connectionState() == ClientConnectionState::Connected &&
+                (now - lastHeartbeatAt >= kHeartbeatInterval)) {
+                lastHeartbeatAt = now;
+                sendHeartbeat(steadyNowNs());
+            }
+            continue;
+        }
+
+        std::size_t drainedTotal = 0;
+        std::size_t localChannels = 2;
+        double localSampleRate = 48000.0;
+        {
+            std::lock_guard<std::mutex> dspLock(dspMutex_);
+            if (audioState_.load(std::memory_order_acquire) != AudioLifecycleState::Prepared) {
+                continue;
+            }
+            localChannels = numChannels_;
+            localSampleRate = sampleRate_;
+            for (;;) {
+                const std::size_t popped = ring_.popBlock(drainPtrs, localChannels, kDrainChunkFrames);
+                if (popped == 0) {
+                    break;
+                }
+                const float* roPtrs[2] = {drainL_.data(), drainR_.data()};
+                analyzer_.pushSamples(roPtrs, localChannels, popped);
+                drainedTotal += popped;
+            }
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastFeatureAt >= kFeatureInterval) {
+            lastFeatureAt = now;
+
+            AnalysisResult res{};
+            PlayheadSnapshot ph{};
+            uint64_t droppedSamplesSnapshot = 0;
+            bool audioPreparedNow = false;
+            {
+                std::lock_guard<std::mutex> dspLock(dspMutex_);
+                if (audioState_.load(std::memory_order_acquire) == AudioLifecycleState::Prepared) {
+                    audioPreparedNow = true;
+                    localChannels = numChannels_;
+                    localSampleRate = sampleRate_;
+                    analyzer_.computeResult(res);
+                    (void)ring_.tryReadLatestPlayhead(ph);
+                    droppedSamplesSnapshot = ring_.droppedSamples();
+                }
+            }
+
+            if (!audioPreparedNow) {
+                continue;
+            }
+
+            updateSnapshotFromResult(res, ph);
+
+            if (client_.connectionState() == ClientConnectionState::Connected) {
+                bool regPending = false;
+                bool metaDirty = false;
+                Uuid pUid;
+                {
+                    std::lock_guard<std::mutex> lock(metaMutex_);
+                    pUid = persistentTrackUid_;
+                    regPending = registrationPending_;
+                    metaDirty = metadataDirty_;
+                }
+                if (regPending) {
+                    sendRegistration();
+                } else if (metaDirty) {
+                    sendMetadataUpdate();
+                }
+
+                protocol::TrackFeaturePayloadV1 frame{};
+                runtimeInstanceId_.copyTo(frame.runtimeInstanceId);
+                pUid.copyTo(frame.persistentTrackUid);
+                frame.steadyTimestampNs = steadyNowNs();
+                frame.dawTimeSec = ph.dawTimeSec;
+                frame.droppedAudioSamples = droppedSamplesSnapshot;
+                frame.rmsDb[0] = res.rmsDb[0];
+                frame.rmsDb[1] = (localChannels > 1) ? res.rmsDb[1] : res.rmsDb[0];
+                frame.peakDb[0] = res.peakDb[0];
+                frame.peakDb[1] = (localChannels > 1) ? res.peakDb[1] : res.peakDb[0];
+                for (std::size_t b = 0; b < protocol::kNumBasicBands; ++b) {
+                    frame.bandEnergyDb[b] = res.bandEnergyDb[b];
+                }
+                frame.sampleRate = static_cast<uint32_t>(localSampleRate + 0.5);
+                frame.numChannels = static_cast<uint16_t>(localChannels);
+                frame.flags = (ph.isPlaying ? protocol::FeatureFlags::kIsPlaying : 0u) |
+                              (ph.dawTimeValid ? protocol::FeatureFlags::kDawTimeValid : 0u) |
+                              (isBypassed_.load(std::memory_order_relaxed)
+                                   ? protocol::FeatureFlags::kIsBypassed
+                                   : 0u) |
+                              (res.isSilent ? protocol::FeatureFlags::kIsSilent : 0u);
+
+                if (client_.sendPacket(protocol::MessageType::FeatureFrame, &frame, sizeof(frame))) {
+                    txFeatureFrames_.fetch_add(1u, std::memory_order_relaxed);
+                    lastHeartbeatAt = now;
+                }
+            }
+        } else if (drainedTotal == 0 &&
+                   client_.connectionState() == ClientConnectionState::Connected &&
+                   (now - lastHeartbeatAt >= kHeartbeatInterval)) {
+            lastHeartbeatAt = now;
+            sendHeartbeat(steadyNowNs());
+        }
+    }
+}
+
+void TrackRuntime::sendRegistration() {
+    protocol::TrackRegistrationPayloadV1 reg{};
+    runtimeInstanceId_.copyTo(reg.runtimeInstanceId);
+
+    uint64_t snapGen = 0;
+    {
+        std::lock_guard<std::mutex> lock(metaMutex_);
+        persistentTrackUid_.copyTo(reg.persistentTrackUid);
+        if (!trackName_.empty()) {
+            std::strncpy(reg.trackName, trackName_.c_str(), sizeof(reg.trackName) - 1);
+        }
+        reg.colourArgb = colourArgb_;
+        reg.flags = static_cast<uint16_t>(
+            (hasHostName_ && !trackName_.empty() ? protocol::RegistrationFlags::kHasName : 0u) |
+            (hasHostColour_ ? protocol::RegistrationFlags::kHasColour : 0u));
+        snapGen = metadataGeneration_;
+    }
+
+    {
+        std::lock_guard<std::mutex> dspLock(dspMutex_);
+        reg.sampleRate = static_cast<uint32_t>(sampleRate_ + 0.5);
+        reg.numChannels = static_cast<uint16_t>(numChannels_);
+    }
+    reg.hostPid = hostPid_;
+    reg.sessionGroupId = sessionGroupId_.load(std::memory_order_acquire);
+    reg.manualRole = manualRole_.load(std::memory_order_acquire);
+
+    const bool accepted = client_.sendPacket(protocol::MessageType::Register, &reg, sizeof(reg));
+    std::lock_guard<std::mutex> lock(metaMutex_);
+    if (accepted) {
+        registrationPending_ = false;
+        if (metadataGeneration_ == snapGen) {
+            metadataDirty_ = false;
+        }
+    } else {
+        registrationPending_ = true;
+    }
+}
+
+void TrackRuntime::sendMetadataUpdate() {
+    protocol::TrackMetadataUpdatePayloadV1 upd{};
+    runtimeInstanceId_.copyTo(upd.runtimeInstanceId);
+
+    uint64_t snapGen = 0;
+    {
+        std::lock_guard<std::mutex> lock(metaMutex_);
+        persistentTrackUid_.copyTo(upd.persistentTrackUid);
+        if (!trackName_.empty()) {
+            std::strncpy(upd.trackName, trackName_.c_str(), sizeof(upd.trackName) - 1);
+        }
+        upd.colourArgb = colourArgb_;
+        upd.flags = static_cast<uint16_t>(
+            (hasHostName_ && !trackName_.empty() ? protocol::RegistrationFlags::kHasName : 0u) |
+            (hasHostColour_ ? protocol::RegistrationFlags::kHasColour : 0u));
+        snapGen = metadataGeneration_;
+    }
+    upd.manualRole = manualRole_.load(std::memory_order_acquire);
+
+    const bool accepted =
+        client_.sendPacket(protocol::MessageType::MetadataUpdate, &upd, sizeof(upd));
+    if (accepted) {
+        std::lock_guard<std::mutex> lock(metaMutex_);
+        if (metadataGeneration_ == snapGen) {
+            metadataDirty_ = false;
+        }
+    }
+}
+
+void TrackRuntime::sendHeartbeat(uint64_t nowNs) {
+    protocol::HeartbeatPayloadV1 hb{};
+    runtimeInstanceId_.copyTo(hb.runtimeInstanceId);
+    hb.steadyTimestampNs = nowNs;
+    hb.flags = isBypassed_.load(std::memory_order_relaxed) ? protocol::FeatureFlags::kIsBypassed : 0u;
+    (void)client_.sendPacket(protocol::MessageType::Heartbeat, &hb, sizeof(hb));
+}
+
+void TrackRuntime::handleServerPacket(const RawPacket& pkt) {
+    if (pkt.header.messageType != static_cast<uint16_t>(protocol::MessageType::MasterControlAck) ||
+        pkt.payload.size() != sizeof(protocol::MasterControlAckPayloadV1)) {
+        return;
+    }
+
+    protocol::MasterControlAckPayloadV1 ack{};
+    std::memcpy(&ack, pkt.payload.data(), sizeof(ack));
+
+    serverPid_.store(ack.serverPid, std::memory_order_relaxed);
+    masterTrackCount_.store(ack.connectedTrackCount, std::memory_order_relaxed);
+    sessionConflict_.store((ack.directiveFlags & protocol::DirectiveFlags::kSessionConflict) != 0u,
+                           std::memory_order_relaxed);
+
+    if ((ack.directiveFlags & protocol::DirectiveFlags::kReassignPersistentUid) != 0u) {
+        const Uuid newUid = Uuid::fromBytes(ack.assignedPersistentUid);
+        if (!newUid.isNull()) {
+            std::string effectiveName;
+            {
+                std::lock_guard<std::mutex> lock(metaMutex_);
+                persistentTrackUid_ = newUid;
+                ++metadataGeneration_;
+                metadataDirty_ = false;
+                effectiveName = (hasHostName_ && !trackName_.empty())
+                                    ? trackName_
+                                    : ("Track " + newUid.toShortHex(8));
+            }
+            uidReassignedCount_.fetch_add(1u, std::memory_order_relaxed);
+            uidReassignedNotifyHost_.store(true, std::memory_order_release);
+
+            std::lock_guard<std::mutex> lock(snapshotMutex_);
+            cachedSnapshot_.persistentUidHex = newUid.toShortHex(8);
+            cachedSnapshot_.persistentUidFull = newUid.toString();
+            cachedSnapshot_.displayName = effectiveName;
+        }
+    }
+}
+
+void TrackRuntime::updateSnapshotFromResult(const AnalysisResult& res, const PlayheadSnapshot& ph) {
+    std::size_t localChannels = 2;
+    {
+        std::lock_guard<std::mutex> dspLock(dspMutex_);
+        localChannels = numChannels_;
+    }
+    std::lock_guard<std::mutex> lock(snapshotMutex_);
+    cachedSnapshot_.rmsDb = res.rmsDb;
+    cachedSnapshot_.peakDb = res.peakDb;
+    if (localChannels == 1) {
+        cachedSnapshot_.rmsDb[1] = res.rmsDb[0];
+        cachedSnapshot_.peakDb[1] = res.peakDb[0];
+    }
+    cachedSnapshot_.isSilent = res.isSilent;
+    cachedSnapshot_.isPlaying = ph.isPlaying;
+}
+
+} // namespace md
+
+================================================================================
+[3a. MasterRuntime.hpp] MixingDoctor/core/include/md/MasterRuntime.hpp (141 lines)
+================================================================================
+#pragma once
+
+#include "md/BasicAnalyzer.hpp"
+#include "md/ITelemetryTransport.hpp"
+#include "md/RuntimeLifecycle.hpp"
+#include "md/SessionRegistry.hpp"
+#include "md/SpscAudioRingBuffer.hpp"
+#include "md/UdsTransport.hpp"
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace md {
+
+struct MasterUiSnapshot {
+    TransportBindStatus bindStatus = TransportBindStatus::Ok;
+    bool serverStarted = false;
+    std::string resolvedSocketPath;
+    std::string diagnosticLog;
+    uint32_t serverPid = 0;
+    uint16_t sessionGroupId = 1;
+    std::size_t activeConnections = 0;
+    uint64_t totalPacketsReceived = 0;
+    uint64_t totalFeatureFramesReceived = 0;
+    std::array<float, 2> masterBusRmsDb{-120.0f, -120.0f};
+    std::array<float, 2> masterBusPeakDb{-120.0f, -120.0f};
+    bool masterBusSilent = true;
+    SessionSnapshot session{};
+};
+
+/**
+ * Non-JUCE runtime engine for MIXING DOCTOR MASTER.
+ *
+ * Hosts UdsServer + SessionRegistry and optionally meters the Stereo Out bus
+ * without ever modifying or delaying the audio signal.
+ *
+ * Threading contract mirrors TrackRuntime:
+ *  - tapAudioFloat() / tapAudioDouble() are strictly wait-free, lock-free, and
+ *    heap-allocation-free for the real-time audio thread.
+ *  - prepare() / release() / start() / stop() / setSessionGroup() are
+ *    serialized under lifecycleMutex_, with independent AudioLifecycleState
+ *    and IpcLifecycleState machines.
+ *  - workerCvMutex_ is strictly separated from lifecycleMutex_ and never held
+ *    across thread joins.
+ */
+class MasterRuntime {
+public:
+    MasterRuntime();
+    ~MasterRuntime();
+
+    MasterRuntime(const MasterRuntime&) = delete;
+    MasterRuntime& operator=(const MasterRuntime&) = delete;
+
+    [[nodiscard]] TransportBindStatus start(uint16_t sessionGroupId = 1,
+                                            const std::string& overrideSocketDir = {});
+    void stop() noexcept;
+
+    [[nodiscard]] TransportBindStatus setSessionGroup(uint16_t sessionGroupId);
+
+    void prepare(double sampleRate, std::size_t numChannels, std::size_t maxBlockSize);
+    void release() noexcept;
+
+    // Real-time audio thread entry points (wait-free, zero allocations, read-only on audio pointers)
+    void tapAudioFloat(const float* const* channelPtrs,
+                       std::size_t numChannels,
+                       std::size_t numSamples,
+                       const PlayheadSnapshot& playhead,
+                       bool isBypassed) noexcept;
+
+    void tapAudioDouble(const double* const* channelPtrs,
+                        std::size_t numChannels,
+                        std::size_t numSamples,
+                        const PlayheadSnapshot& playhead,
+                        bool isBypassed) noexcept;
+
+    [[nodiscard]] MasterUiSnapshot snapshot() const;
+    [[nodiscard]] TransportBindStatus lastBindStatus() const noexcept;
+    [[nodiscard]] std::string resolvedSocketPath() const;
+    [[nodiscard]] uint16_t sessionGroupId() const noexcept;
+    [[nodiscard]] IpcLifecycleState ipcState() const noexcept;
+    [[nodiscard]] AudioLifecycleState audioState() const noexcept;
+
+private:
+    static constexpr uint64_t kAudioEnabledBit = uint64_t{1} << 63;
+    static constexpr uint64_t kAudioInFlightMask = kAudioEnabledBit - 1u;
+
+    static_assert(std::atomic<uint64_t>::is_always_lock_free,
+                  "MasterRuntime audioGate_ requires lock-free std::atomic<uint64_t>");
+
+    TransportBindStatus startLocked(uint16_t sessionGroupId, const std::string& overrideSocketDir);
+    void stopLocked() noexcept;
+    void releaseLocked() noexcept;
+    void disableAudioGateAndWaitForProducers() noexcept;
+
+    void startWorker();
+    void stopWorker() noexcept;
+    void workerLoop();
+    void refreshSnapshot();
+
+    const uint32_t serverPid_;
+    std::atomic<uint16_t> sessionGroupId_{1};
+    std::string overrideSocketDir_;
+
+    SessionRegistry registry_;
+    UdsServer server_;
+
+    std::atomic<IpcLifecycleState> ipcState_{IpcLifecycleState::Stopped};
+    std::atomic<AudioLifecycleState> audioState_{AudioLifecycleState::Released};
+    std::atomic<uint64_t> audioGate_{0};
+    std::atomic<bool> serverStarted_{false};
+    std::atomic<TransportBindStatus> bindStatus_{TransportBindStatus::Ok};
+    std::atomic<uint64_t> totalPacketsReceived_{0};
+    std::atomic<uint64_t> totalFeatureFramesReceived_{0};
+
+    mutable std::mutex lifecycleMutex_;
+    mutable std::mutex dspMutex_;
+    double sampleRate_ = 48000.0;
+    std::size_t numChannels_ = 2;
+    SpscAudioRingBuffer ring_;
+    BasicAnalyzer analyzer_;
+    std::vector<float> drainL_;
+    std::vector<float> drainR_;
+
+    std::mutex workerCvMutex_;
+    std::condition_variable workerCv_;
+    bool workerStop_ = false;
+    bool workerRunning_ = false;
+    std::thread worker_;
+
+    mutable std::mutex snapshotMutex_;
+    MasterUiSnapshot cachedSnapshot_{};
+};
+
+} // namespace md
+
+================================================================================
+[3b. MasterRuntime.cpp] MixingDoctor/core/src/MasterRuntime.cpp (376 lines)
+================================================================================
+#include "md/MasterRuntime.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <unistd.h>
+
+namespace md {
+
+namespace {
+
+constexpr std::size_t kDoubleChunkFrames = 512;
+constexpr std::size_t kDrainChunkFrames = 2048;
+constexpr int kMaintenanceTickMs = 66;
+
+struct AudioGateScope {
+    std::atomic<uint64_t>& gate;
+    ~AudioGateScope() noexcept { gate.fetch_sub(1u, std::memory_order_release); }
+};
+
+} // namespace
+
+MasterRuntime::MasterRuntime()
+    : serverPid_(static_cast<uint32_t>(::getpid())),
+      registry_(serverPid_) {
+    drainL_.assign(kDrainChunkFrames, 0.0f);
+    drainR_.assign(kDrainChunkFrames, 0.0f);
+    ring_.allocate(2, 32768);
+    analyzer_.prepare(48000.0, 2, 2048);
+
+    server_.setCallbacks(
+        [this](uint64_t connId, const RawPacket& pkt) {
+            totalPacketsReceived_.fetch_add(1u, std::memory_order_relaxed);
+            if (pkt.header.messageType == static_cast<uint16_t>(protocol::MessageType::FeatureFrame)) {
+                totalFeatureFramesReceived_.fetch_add(1u, std::memory_order_relaxed);
+            }
+            std::optional<protocol::MasterControlAckPayloadV1> reply;
+            if (registry_.handlePacket(connId, pkt, SessionRegistry::steadyNowNs(), reply) &&
+                reply.has_value()) {
+                (void)server_.sendToConnection(connId,
+                                               protocol::MessageType::MasterControlAck,
+                                               &*reply,
+                                               sizeof(*reply));
+            }
+        },
+        [this](uint64_t connId) { registry_.onConnectionClosed(connId); });
+
+    std::lock_guard<std::mutex> lock(snapshotMutex_);
+    cachedSnapshot_.serverPid = serverPid_;
+}
+
+MasterRuntime::~MasterRuntime() {
+    release();
+    stop();
+}
+
+TransportBindStatus MasterRuntime::start(uint16_t sessionGroupId, const std::string& overrideSocketDir) {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+    return startLocked(sessionGroupId, overrideSocketDir);
+}
+
+TransportBindStatus MasterRuntime::startLocked(uint16_t sessionGroupId,
+                                               const std::string& overrideSocketDir) {
+    stopLocked();
+
+    ipcState_.store(IpcLifecycleState::Starting, std::memory_order_release);
+
+    const uint16_t clamped = std::clamp<uint16_t>(sessionGroupId, 1, 4);
+    sessionGroupId_.store(clamped, std::memory_order_release);
+    overrideSocketDir_ = overrideSocketDir;
+
+    registry_.clear();
+    registry_.setServerPid(serverPid_);
+
+    const TransportBindStatus st = server_.start(clamped, overrideSocketDir_);
+    bindStatus_.store(st, std::memory_order_release);
+    serverStarted_.store(st == TransportBindStatus::Ok, std::memory_order_release);
+
+    if (st == TransportBindStatus::Ok) {
+        startWorker();
+        ipcState_.store(IpcLifecycleState::Running, std::memory_order_release);
+    } else {
+        ipcState_.store(IpcLifecycleState::Stopped, std::memory_order_release);
+    }
+
+    refreshSnapshot();
+    return st;
+}
+
+void MasterRuntime::stop() noexcept {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+    stopLocked();
+}
+
+void MasterRuntime::stopLocked() noexcept {
+    const IpcLifecycleState cur = ipcState_.load(std::memory_order_acquire);
+    if (cur == IpcLifecycleState::Stopped && !serverStarted_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    ipcState_.store(IpcLifecycleState::Stopping, std::memory_order_release);
+    stopWorker();
+    server_.stop();
+    serverStarted_.store(false, std::memory_order_release);
+    registry_.clear();
+    ipcState_.store(IpcLifecycleState::Stopped, std::memory_order_release);
+    refreshSnapshot();
+}
+
+TransportBindStatus MasterRuntime::setSessionGroup(uint16_t sessionGroupId) {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+    const uint16_t clamped = std::clamp<uint16_t>(sessionGroupId, 1, 4);
+    if (clamped == sessionGroupId_.load(std::memory_order_acquire) &&
+        ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running &&
+        serverStarted_.load(std::memory_order_acquire)) {
+        return bindStatus_.load(std::memory_order_acquire);
+    }
+    return startLocked(clamped, overrideSocketDir_);
+}
+
+void MasterRuntime::disableAudioGateAndWaitForProducers() noexcept {
+    audioGate_.fetch_and(~kAudioEnabledBit, std::memory_order_acq_rel);
+    while ((audioGate_.load(std::memory_order_acquire) & kAudioInFlightMask) != 0u) {
+        std::this_thread::yield();
+    }
+}
+
+void MasterRuntime::prepare(double sampleRate, std::size_t numChannels, std::size_t maxBlockSize) {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+
+    disableAudioGateAndWaitForProducers();
+    audioState_.store(AudioLifecycleState::Preparing, std::memory_order_release);
+
+    const double safeRate = (sampleRate > 1000.0) ? sampleRate : 48000.0;
+    const std::size_t safeCh = std::clamp<std::size_t>(numChannels, 1, 2);
+    const std::size_t minFrames =
+        std::max<std::size_t>(static_cast<std::size_t>(safeRate * 2.0),
+                              std::max<std::size_t>(maxBlockSize * 8u, 16384u));
+
+    {
+        std::lock_guard<std::mutex> dspLock(dspMutex_);
+        sampleRate_ = safeRate;
+        numChannels_ = safeCh;
+        ring_.allocate(safeCh, minFrames);
+        analyzer_.prepare(safeRate, safeCh, 2048);
+    }
+
+    audioState_.store(AudioLifecycleState::Prepared, std::memory_order_release);
+    audioGate_.fetch_or(kAudioEnabledBit, std::memory_order_release);
+
+    if (ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running) {
+        workerCv_.notify_all();
+    }
+}
+
+void MasterRuntime::release() noexcept {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+    releaseLocked();
+}
+
+void MasterRuntime::releaseLocked() noexcept {
+    if (audioState_.load(std::memory_order_acquire) == AudioLifecycleState::Released) {
+        return;
+    }
+
+    audioState_.store(AudioLifecycleState::Releasing, std::memory_order_release);
+    disableAudioGateAndWaitForProducers();
+
+    {
+        std::lock_guard<std::mutex> dspLock(dspMutex_);
+        ring_.reset();
+        analyzer_.reset();
+    }
+
+    audioState_.store(AudioLifecycleState::Released, std::memory_order_release);
+}
+
+void MasterRuntime::tapAudioFloat(const float* const* channelPtrs,
+                                  std::size_t numChannels,
+                                  std::size_t numSamples,
+                                  const PlayheadSnapshot& playhead,
+                                  bool /*isBypassed*/) noexcept {
+    if ((audioGate_.load(std::memory_order_acquire) & kAudioEnabledBit) == 0u) {
+        return;
+    }
+    const uint64_t prev = audioGate_.fetch_add(1u, std::memory_order_acquire);
+    AudioGateScope scope{audioGate_};
+    if ((prev & kAudioEnabledBit) == 0u) {
+        return;
+    }
+    (void)ring_.pushBlock(channelPtrs, numChannels, numSamples, playhead);
+}
+
+void MasterRuntime::tapAudioDouble(const double* const* channelPtrs,
+                                   std::size_t numChannels,
+                                   std::size_t numSamples,
+                                   const PlayheadSnapshot& playhead,
+                                   bool /*isBypassed*/) noexcept {
+    if ((audioGate_.load(std::memory_order_acquire) & kAudioEnabledBit) == 0u) {
+        return;
+    }
+    const uint64_t prev = audioGate_.fetch_add(1u, std::memory_order_acquire);
+    AudioGateScope scope{audioGate_};
+    if ((prev & kAudioEnabledBit) == 0u) {
+        return;
+    }
+
+    if (numSamples == 0) {
+        (void)ring_.pushBlock(nullptr, 0, 0, playhead);
+        return;
+    }
+    if (channelPtrs == nullptr || numChannels == 0) {
+        return;
+    }
+
+    std::array<float, kDoubleChunkFrames> tmpL{};
+    std::array<float, kDoubleChunkFrames> tmpR{};
+    const std::size_t safeCh = std::min<std::size_t>(numChannels, 2);
+
+    std::size_t offset = 0;
+    while (offset < numSamples) {
+        const std::size_t chunk = std::min<std::size_t>(numSamples - offset, kDoubleChunkFrames);
+        const double* srcL = channelPtrs[0];
+        if (srcL != nullptr) {
+            for (std::size_t i = 0; i < chunk; ++i) {
+                tmpL[i] = static_cast<float>(srcL[offset + i]);
+            }
+        } else {
+            tmpL.fill(0.0f);
+        }
+
+        const float* ptrs[2] = {tmpL.data(), nullptr};
+        if (safeCh > 1) {
+            const double* srcR = channelPtrs[1];
+            if (srcR != nullptr) {
+                for (std::size_t i = 0; i < chunk; ++i) {
+                    tmpR[i] = static_cast<float>(srcR[offset + i]);
+                }
+            } else {
+                tmpR.fill(0.0f);
+            }
+            ptrs[1] = tmpR.data();
+        }
+
+        (void)ring_.pushBlock(ptrs, safeCh, chunk, playhead);
+        offset += chunk;
+    }
+}
+
+MasterUiSnapshot MasterRuntime::snapshot() const {
+    std::lock_guard<std::mutex> lock(snapshotMutex_);
+    return cachedSnapshot_;
+}
+
+TransportBindStatus MasterRuntime::lastBindStatus() const noexcept {
+    return bindStatus_.load(std::memory_order_acquire);
+}
+
+std::string MasterRuntime::resolvedSocketPath() const {
+    return server_.resolvedSocketPath();
+}
+
+uint16_t MasterRuntime::sessionGroupId() const noexcept {
+    return sessionGroupId_.load(std::memory_order_acquire);
+}
+
+IpcLifecycleState MasterRuntime::ipcState() const noexcept {
+    return ipcState_.load(std::memory_order_acquire);
+}
+
+AudioLifecycleState MasterRuntime::audioState() const noexcept {
+    return audioState_.load(std::memory_order_acquire);
+}
+
+void MasterRuntime::startWorker() {
+    std::lock_guard<std::mutex> lock(workerCvMutex_);
+    if (workerRunning_) {
+        return;
+    }
+    workerStop_ = false;
+    workerRunning_ = true;
+    worker_ = std::thread(&MasterRuntime::workerLoop, this);
+}
+
+void MasterRuntime::stopWorker() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(workerCvMutex_);
+        if (!workerRunning_) {
+            return;
+        }
+        workerStop_ = true;
+    }
+    workerCv_.notify_all();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    std::lock_guard<std::mutex> lock(workerCvMutex_);
+    workerRunning_ = false;
+}
+
+void MasterRuntime::workerLoop() {
+    float* drainPtrs[2] = {drainL_.data(), drainR_.data()};
+    auto lastPruneAt = std::chrono::steady_clock::now();
+
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(workerCvMutex_);
+            workerCv_.wait_for(lock, std::chrono::milliseconds(kMaintenanceTickMs), [this] {
+                return workerStop_;
+            });
+            if (workerStop_) {
+                break;
+            }
+        }
+
+        if (audioState_.load(std::memory_order_acquire) == AudioLifecycleState::Prepared) {
+            std::lock_guard<std::mutex> dspLock(dspMutex_);
+            if (audioState_.load(std::memory_order_acquire) == AudioLifecycleState::Prepared) {
+                for (;;) {
+                    const std::size_t popped =
+                        ring_.popBlock(drainPtrs, numChannels_, kDrainChunkFrames);
+                    if (popped == 0) {
+                        break;
+                    }
+                    const float* roPtrs[2] = {drainL_.data(), drainR_.data()};
+                    analyzer_.pushSamples(roPtrs, numChannels_, popped);
+                }
+            }
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastPruneAt >= std::chrono::milliseconds(250)) {
+            lastPruneAt = now;
+            (void)registry_.pruneStale(SessionRegistry::steadyNowNs());
+        }
+
+        refreshSnapshot();
+    }
+}
+
+void MasterRuntime::refreshSnapshot() {
+    AnalysisResult busRes{};
+    std::size_t localChannels = 2;
+    {
+        std::lock_guard<std::mutex> dspLock(dspMutex_);
+        localChannels = numChannels_;
+        if (audioState_.load(std::memory_order_acquire) == AudioLifecycleState::Prepared) {
+            analyzer_.computeResult(busRes);
+        }
+    }
+
+    const uint64_t nowNs = SessionRegistry::steadyNowNs();
+    SessionSnapshot sess = registry_.snapshot(nowNs);
+
+    std::lock_guard<std::mutex> lock(snapshotMutex_);
+    cachedSnapshot_.bindStatus = bindStatus_.load(std::memory_order_acquire);
+    cachedSnapshot_.serverStarted = serverStarted_.load(std::memory_order_acquire);
+    cachedSnapshot_.resolvedSocketPath = server_.resolvedSocketPath();
+    cachedSnapshot_.diagnosticLog = server_.diagnosticLog();
+    cachedSnapshot_.serverPid = serverPid_;
+    cachedSnapshot_.sessionGroupId = sessionGroupId_.load(std::memory_order_acquire);
+    cachedSnapshot_.activeConnections = server_.activeConnectionCount();
+    cachedSnapshot_.totalPacketsReceived = totalPacketsReceived_.load(std::memory_order_relaxed);
+    cachedSnapshot_.totalFeatureFramesReceived =
+        totalFeatureFramesReceived_.load(std::memory_order_relaxed);
+    cachedSnapshot_.masterBusRmsDb = busRes.rmsDb;
+    cachedSnapshot_.masterBusPeakDb = busRes.peakDb;
+    if (localChannels == 1) {
+        cachedSnapshot_.masterBusRmsDb[1] = busRes.rmsDb[0];
+        cachedSnapshot_.masterBusPeakDb[1] = busRes.peakDb[0];
+    }
+    cachedSnapshot_.masterBusSilent = busRes.isSilent;
+    cachedSnapshot_.session = std::move(sess);
+}
+
+} // namespace md
+
+================================================================================
+[4. SessionRegistry.cpp] MixingDoctor/core/src/SessionRegistry.cpp (414 lines)
+================================================================================
+#include "md/SessionRegistry.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <unistd.h>
+#include <unordered_map>
+
+namespace md {
+
+std::size_t SessionRegistry::UuidHash::operator()(const Uuid& id) const noexcept {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    std::memcpy(&h1, id.bytes.data(), 8);
+    std::memcpy(&h2, id.bytes.data() + 8, 8);
+    return static_cast<std::size_t>(h1 ^ (h2 * 0x9e3779b97f4a7c15ULL));
+}
+
+SessionRegistry::SessionRegistry(uint32_t serverPid) noexcept
+    : serverPid_(serverPid != 0 ? serverPid : static_cast<uint32_t>(::getpid())) {}
+
+void SessionRegistry::setServerPid(uint32_t pid) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    serverPid_ = pid;
+}
+
+uint64_t SessionRegistry::steadyNowNs() noexcept {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+}
+
+std::string SessionRegistry::sanitizeTrackName(const char (&raw)[protocol::kTrackNameMaxBytes],
+                                                 const Uuid& persistentUid) {
+    std::size_t len = 0;
+    while (len < protocol::kTrackNameMaxBytes && raw[len] != '\0') {
+        ++len;
+    }
+    std::string name(raw, len);
+    const bool onlySpaces = std::all_of(name.begin(), name.end(), [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    });
+    if (name.empty() || onlySpaces) {
+        return "Track " + persistentUid.toShortHex(4);
+    }
+    return name;
+}
+
+bool SessionRegistry::handlePacket(uint64_t connectionId,
+                                   const RawPacket& packet,
+                                   uint64_t nowNs,
+                                   std::optional<protocol::MasterControlAckPayloadV1>& replyOut) {
+    replyOut.reset();
+
+    if (connectionId == 0 ||
+        packet.header.magic != protocol::kProtocolMagic ||
+        packet.header.protocolVersion != protocol::kProtocolVersion ||
+        packet.header.payloadBytes != packet.payload.size() ||
+        packet.payload.size() > protocol::kMaxPacketPayloadBytes) {
+        return false;
+    }
+
+    const auto type = static_cast<protocol::MessageType>(packet.header.messageType);
+
+    switch (type) {
+    case protocol::MessageType::Register: {
+        if (packet.payload.size() != sizeof(protocol::TrackRegistrationPayloadV1)) {
+            return false;
+        }
+        protocol::TrackRegistrationPayloadV1 msg{};
+        std::memcpy(&msg, packet.payload.data(), sizeof(msg));
+        return handleRegistration(connectionId, msg, nowNs, replyOut);
+    }
+    case protocol::MessageType::MetadataUpdate: {
+        if (packet.payload.size() != sizeof(protocol::TrackMetadataUpdatePayloadV1)) {
+            return false;
+        }
+        protocol::TrackMetadataUpdatePayloadV1 msg{};
+        std::memcpy(&msg, packet.payload.data(), sizeof(msg));
+        return handleMetadataUpdate(connectionId, msg, nowNs);
+    }
+    case protocol::MessageType::FeatureFrame: {
+        if (packet.payload.size() != sizeof(protocol::TrackFeaturePayloadV1)) {
+            return false;
+        }
+        protocol::TrackFeaturePayloadV1 msg{};
+        std::memcpy(&msg, packet.payload.data(), sizeof(msg));
+        return handleFeatureFrame(connectionId, msg, nowNs);
+    }
+    case protocol::MessageType::Heartbeat: {
+        if (packet.payload.size() != sizeof(protocol::HeartbeatPayloadV1)) {
+            return false;
+        }
+        protocol::HeartbeatPayloadV1 msg{};
+        std::memcpy(&msg, packet.payload.data(), sizeof(msg));
+        return handleHeartbeat(connectionId, msg, nowNs, replyOut);
+    }
+    case protocol::MessageType::Disconnect: {
+        if (packet.payload.size() != sizeof(protocol::HeartbeatPayloadV1)) {
+            return false;
+        }
+        protocol::HeartbeatPayloadV1 msg{};
+        std::memcpy(&msg, packet.payload.data(), sizeof(msg));
+        return handleDisconnect(connectionId, msg);
+    }
+    case protocol::MessageType::MasterControlAck:
+        return true;
+    }
+    return false;
+}
+
+bool SessionRegistry::handleRegistration(
+    uint64_t connectionId,
+    const protocol::TrackRegistrationPayloadV1& msg,
+    uint64_t nowNs,
+    std::optional<protocol::MasterControlAckPayloadV1>& ackOut) {
+    ackOut.reset();
+    const Uuid runtimeId = Uuid::fromBytes(msg.runtimeInstanceId);
+    if (connectionId == 0 || runtimeId.isNull() || msg.sessionGroupId > 4u) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    // Policy: While a runtimeInstanceId is actively bound to connectionId C1,
+    // a duplicate Register for that same runtimeInstanceId from a different
+    // connectionId C2 != C1 is rejected deterministically without disturbing C1.
+    auto existingIt = tracks_.find(runtimeId);
+    if (existingIt != tracks_.end() && existingIt->second.connectionId != connectionId) {
+        return false;
+    }
+
+    Uuid persistentUid = Uuid::fromBytes(msg.persistentTrackUid);
+    bool reassigned = false;
+
+    if (persistentUid.isNull()) {
+        do {
+            persistentUid = Uuid::generateV4();
+        } while (persistentToRuntime_.contains(persistentUid));
+        reassigned = true;
+    } else {
+        auto claimIt = persistentToRuntime_.find(persistentUid);
+        if (claimIt != persistentToRuntime_.end() && claimIt->second != runtimeId) {
+            // Another live runtimeInstanceId currently owns this persistentTrackUid -> duplicated track!
+            do {
+                persistentUid = Uuid::generateV4();
+            } while (persistentToRuntime_.contains(persistentUid));
+            reassigned = true;
+        }
+    }
+
+    if (existingIt != tracks_.end() && existingIt->second.persistentTrackUid != persistentUid) {
+        auto oldClaim = persistentToRuntime_.find(existingIt->second.persistentTrackUid);
+        if (oldClaim != persistentToRuntime_.end() && oldClaim->second == runtimeId) {
+            persistentToRuntime_.erase(oldClaim);
+        }
+    }
+
+    TrackEntry& entry = tracks_[runtimeId];
+    const bool isNew = (entry.registeredAtNs == 0);
+    entry.runtimeInstanceId = runtimeId;
+    entry.persistentTrackUid = persistentUid;
+    entry.connectionId = connectionId;
+    entry.hasHostName = (msg.flags & protocol::RegistrationFlags::kHasName) != 0u;
+    entry.hasHostColour = (msg.flags & protocol::RegistrationFlags::kHasColour) != 0u;
+    entry.isMasterBus = (msg.flags & protocol::RegistrationFlags::kIsMasterBus) != 0u;
+    entry.displayName = sanitizeTrackName(msg.trackName, persistentUid);
+    entry.colourArgb = entry.hasHostColour ? msg.colourArgb : 0xFF808080u;
+    entry.sampleRate = msg.sampleRate;
+    entry.hostPid = msg.hostPid;
+    entry.numChannels = msg.numChannels;
+    entry.sessionGroupId = msg.sessionGroupId;
+    entry.manualRole = msg.manualRole;
+    if (isNew) {
+        entry.registeredAtNs = nowNs;
+    }
+    entry.lastSeenNs = nowNs;
+
+    persistentToRuntime_[persistentUid] = runtimeId;
+
+    protocol::MasterControlAckPayloadV1 ack{};
+    runtimeId.copyTo(ack.targetRuntimeInstanceId);
+    persistentUid.copyTo(ack.assignedPersistentUid);
+    ack.serverTimestampNs = nowNs;
+    ack.serverPid = serverPid_;
+    ack.connectedTrackCount = static_cast<uint16_t>(std::min<std::size_t>(tracks_.size(), 65535u));
+    ack.directiveFlags = protocol::DirectiveFlags::kHeartbeatAck;
+    if (reassigned) {
+        ack.directiveFlags = static_cast<uint16_t>(
+            ack.directiveFlags | protocol::DirectiveFlags::kReassignPersistentUid);
+    }
+    ackOut = ack;
+    return true;
+}
+
+bool SessionRegistry::handleMetadataUpdate(uint64_t connectionId,
+                                           const protocol::TrackMetadataUpdatePayloadV1& msg,
+                                           uint64_t nowNs) {
+    const Uuid runtimeId = Uuid::fromBytes(msg.runtimeInstanceId);
+    const Uuid persistentUid = Uuid::fromBytes(msg.persistentTrackUid);
+    if (connectionId == 0 || runtimeId.isNull() || persistentUid.isNull()) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = tracks_.find(runtimeId);
+    if (it == tracks_.end()) {
+        return false;
+    }
+    TrackEntry& entry = it->second;
+    if (entry.connectionId != connectionId || entry.persistentTrackUid != persistentUid) {
+        return false;
+    }
+
+    entry.hasHostName = (msg.flags & protocol::RegistrationFlags::kHasName) != 0u;
+    entry.hasHostColour = (msg.flags & protocol::RegistrationFlags::kHasColour) != 0u;
+    entry.displayName = sanitizeTrackName(msg.trackName, entry.persistentTrackUid);
+    if (entry.hasHostColour) {
+        entry.colourArgb = msg.colourArgb;
+    }
+    entry.manualRole = msg.manualRole;
+    entry.lastSeenNs = nowNs;
+    return true;
+}
+
+bool SessionRegistry::handleFeatureFrame(uint64_t connectionId,
+                                         const protocol::TrackFeaturePayloadV1& msg,
+                                         uint64_t nowNs) {
+    const Uuid runtimeId = Uuid::fromBytes(msg.runtimeInstanceId);
+    const Uuid persistentUid = Uuid::fromBytes(msg.persistentTrackUid);
+    if (connectionId == 0 || runtimeId.isNull() || persistentUid.isNull()) {
+        return false;
+    }
+
+    if (!std::isfinite(msg.dawTimeSec) ||
+        !std::isfinite(msg.rmsDb[0]) || !std::isfinite(msg.rmsDb[1]) ||
+        !std::isfinite(msg.peakDb[0]) || !std::isfinite(msg.peakDb[1])) {
+        return false;
+    }
+    for (std::size_t b = 0; b < protocol::kNumBasicBands; ++b) {
+        if (!std::isfinite(msg.bandEnergyDb[b])) {
+            return false;
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = tracks_.find(runtimeId);
+    if (it == tracks_.end()) {
+        return false;
+    }
+    TrackEntry& entry = it->second;
+    if (entry.connectionId != connectionId || entry.persistentTrackUid != persistentUid) {
+        return false;
+    }
+
+    entry.hasFeatureFrame = true;
+    entry.lastSeenNs = nowNs;
+    entry.frameCount += 1;
+    entry.droppedAudioSamples = msg.droppedAudioSamples;
+    entry.dawTimeSec = msg.dawTimeSec;
+    entry.sampleRate = msg.sampleRate;
+    entry.numChannels = msg.numChannels;
+    entry.featureFlags = msg.flags;
+    entry.rmsDb = {msg.rmsDb[0], msg.rmsDb[1]};
+    entry.peakDb = {msg.peakDb[0], msg.peakDb[1]};
+    for (std::size_t b = 0; b < protocol::kNumBasicBands; ++b) {
+        entry.bandEnergyDb[b] = msg.bandEnergyDb[b];
+    }
+    return true;
+}
+
+bool SessionRegistry::handleHeartbeat(
+    uint64_t connectionId,
+    const protocol::HeartbeatPayloadV1& msg,
+    uint64_t nowNs,
+    std::optional<protocol::MasterControlAckPayloadV1>& ackOut) {
+    ackOut.reset();
+    const Uuid runtimeId = Uuid::fromBytes(msg.runtimeInstanceId);
+    if (connectionId == 0 || runtimeId.isNull()) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = tracks_.find(runtimeId);
+    if (it == tracks_.end() || it->second.connectionId != connectionId) {
+        return false;
+    }
+
+    it->second.lastSeenNs = nowNs;
+
+    protocol::MasterControlAckPayloadV1 ack{};
+    runtimeId.copyTo(ack.targetRuntimeInstanceId);
+    it->second.persistentTrackUid.copyTo(ack.assignedPersistentUid);
+    ack.serverTimestampNs = nowNs;
+    ack.serverPid = serverPid_;
+    ack.connectedTrackCount = static_cast<uint16_t>(std::min<std::size_t>(tracks_.size(), 65535u));
+    ack.directiveFlags = protocol::DirectiveFlags::kHeartbeatAck;
+    ackOut = ack;
+    return true;
+}
+
+bool SessionRegistry::handleDisconnect(uint64_t connectionId,
+                                       const protocol::HeartbeatPayloadV1& msg) {
+    const Uuid runtimeId = Uuid::fromBytes(msg.runtimeInstanceId);
+    if (connectionId == 0 || runtimeId.isNull()) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = tracks_.find(runtimeId);
+    if (it == tracks_.end() || it->second.connectionId != connectionId) {
+        return false;
+    }
+    removeTrackLocked(runtimeId);
+    return true;
+}
+
+void SessionRegistry::onConnectionClosed(uint64_t connectionId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<Uuid> toRemove;
+    for (const auto& [runtimeId, entry] : tracks_) {
+        if (entry.connectionId == connectionId) {
+            toRemove.push_back(runtimeId);
+        }
+    }
+    for (const auto& id : toRemove) {
+        removeTrackLocked(id);
+    }
+}
+
+std::size_t SessionRegistry::pruneStale(uint64_t nowNs, uint64_t timeoutNs) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<Uuid> stale;
+    for (const auto& [runtimeId, entry] : tracks_) {
+        if (nowNs >= entry.lastSeenNs && (nowNs - entry.lastSeenNs) > timeoutNs) {
+            stale.push_back(runtimeId);
+        }
+    }
+    for (const auto& id : stale) {
+        removeTrackLocked(id);
+    }
+    return stale.size();
+}
+
+void SessionRegistry::clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    tracks_.clear();
+    persistentToRuntime_.clear();
+}
+
+void SessionRegistry::removeTrackLocked(const Uuid& runtimeId) {
+    auto it = tracks_.find(runtimeId);
+    if (it == tracks_.end()) {
+        return;
+    }
+    auto claimIt = persistentToRuntime_.find(it->second.persistentTrackUid);
+    if (claimIt != persistentToRuntime_.end() && claimIt->second == runtimeId) {
+        persistentToRuntime_.erase(claimIt);
+    }
+    tracks_.erase(it);
+}
+
+std::size_t SessionRegistry::trackCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tracks_.size();
+}
+
+std::optional<TrackEntry> SessionRegistry::findByRuntimeId(const Uuid& runtimeId) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = tracks_.find(runtimeId);
+    if (it == tracks_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+SessionSnapshot SessionRegistry::snapshot(uint64_t nowNs) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    SessionSnapshot snap;
+    snap.generatedAtNs = nowNs;
+    snap.serverPid = serverPid_;
+    snap.tracks.reserve(tracks_.size());
+
+    for (const auto& [id, entry] : tracks_) {
+        (void)id;
+        snap.tracks.push_back(entry);
+    }
+
+    std::sort(snap.tracks.begin(), snap.tracks.end(), [](const TrackEntry& a, const TrackEntry& b) {
+        if (a.registeredAtNs != b.registeredAtNs) {
+            return a.registeredAtNs < b.registeredAtNs;
+        }
+        return a.runtimeInstanceId < b.runtimeInstanceId;
+    });
+
+    std::unordered_map<std::string, int> nameTotals;
+    for (const auto& t : snap.tracks) {
+        nameTotals[t.displayName] += 1;
+    }
+    std::unordered_map<std::string, int> nameSeen;
+    for (auto& t : snap.tracks) {
+        if (nameTotals[t.displayName] > 1) {
+            const int idx = ++nameSeen[t.displayName];
+            t.disambiguatedName = t.displayName + " #" + std::to_string(idx);
+        } else {
+            t.disambiguatedName = t.displayName;
+        }
+    }
+
+    return snap;
+}
+
+} // namespace md
+
+================================================================================
+[5. MixingDoctorPluginUtils.hpp] MixingDoctor/plugins/common/MixingDoctorPluginUtils.hpp (191 lines)
+================================================================================
+#pragma once
+
+#include "md/SpscAudioRingBuffer.hpp"
+#include "md/Uuid.hpp"
+
+#include <juce_audio_processors/juce_audio_processors.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+
+namespace md::plugin {
+
+inline uint64_t steadyNowNs() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+/**
+ * Extracts playhead timing cleanly without heap allocations.
+ */
+inline PlayheadSnapshot capturePlayhead(juce::AudioPlayHead* playHead) noexcept {
+    PlayheadSnapshot snap{};
+    snap.steadyTimestampNs = steadyNowNs();
+    if (playHead == nullptr) {
+        return snap;
+    }
+
+    if (const auto pos = playHead->getPosition()) {
+        snap.isPlaying = pos->getIsPlaying();
+        if (const auto sec = pos->getTimeInSeconds()) {
+            snap.dawTimeSec = *sec;
+            snap.dawTimeValid = true;
+        }
+        if (const auto bpm = pos->getBpm()) {
+            snap.bpm = *bpm;
+        }
+    }
+    return snap;
+}
+
+/**
+ * Thread-safe timer bridge isolating juce::Timer lifetime from AudioProcessor
+ * destruction. Owner clears `handle->owner = nullptr` under `handle->mutex`
+ * before member teardown, ensuring neither timer callbacks nor callAsync
+ * lambdas can access a destroyed processor even if destructors or state loads
+ * occur off the message thread.
+ */
+template <typename OwnerT>
+struct ProcessorHandle {
+    std::mutex mutex;
+    OwnerT* owner = nullptr;
+};
+
+template <typename OwnerT>
+class SafeProcessorTimer final : private juce::Timer {
+public:
+    explicit SafeProcessorTimer(std::shared_ptr<ProcessorHandle<OwnerT>> handle)
+        : handle_(std::move(handle)) {}
+
+    ~SafeProcessorTimer() override { stopTimer(); }
+
+    void startOnMessageThreadOrAsync(
+        int intervalMs,
+        const std::shared_ptr<SafeProcessorTimer<OwnerT>>& selfKeepAlive) {
+        if (auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+            mm != nullptr && mm->isThisTheMessageThread()) {
+            startTimer(intervalMs);
+        } else if (mm != nullptr && selfKeepAlive != nullptr) {
+            auto selfHandle = handle_;
+            juce::MessageManager::callAsync([selfHandle, selfKeepAlive, intervalMs] {
+                std::lock_guard<std::mutex> lock(selfHandle->mutex);
+                if (selfHandle->owner != nullptr) {
+                    selfKeepAlive->startTimer(intervalMs);
+                }
+            });
+        }
+    }
+
+    void stopSafely(const std::shared_ptr<SafeProcessorTimer<OwnerT>>& selfKeepAlive) {
+        if (auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+            mm != nullptr && mm->isThisTheMessageThread()) {
+            stopTimer();
+        } else if (mm != nullptr && selfKeepAlive != nullptr) {
+            juce::MessageManager::callAsync([selfKeepAlive] { selfKeepAlive->stopTimer(); });
+        }
+    }
+
+private:
+    void timerCallback() override {
+        std::lock_guard<std::mutex> lock(handle_->mutex);
+        if (handle_->owner == nullptr) {
+            stopTimer();
+            return;
+        }
+        handle_->owner->onTimerTick();
+    }
+
+    std::shared_ptr<ProcessorHandle<OwnerT>> handle_;
+};
+
+inline void saveTrackStateXml(juce::MemoryBlock& destData,
+                              uint16_t sessionGroupId,
+                              const Uuid& persistentUid) {
+    juce::ValueTree state("MixingDoctorTrackState");
+    state.setProperty("version", 1, nullptr);
+    state.setProperty("sessionGroup", static_cast<int>(std::clamp<uint16_t>(sessionGroupId, 1, 4)), nullptr);
+    state.setProperty("persistentTrackUid", juce::String(persistentUid.toString()), nullptr);
+
+    if (auto xml = state.createXml()) {
+        juce::AudioProcessor::copyXmlToBinary(*xml, destData);
+    }
+}
+
+inline void loadTrackStateXml(const void* data,
+                              int sizeInBytes,
+                              uint16_t& sessionGroupOut,
+                              Uuid& persistentUidOut,
+                              bool& hasUidOut) {
+    sessionGroupOut = 1;
+    persistentUidOut = Uuid{};
+    hasUidOut = false;
+
+    if (data == nullptr || sizeInBytes <= 0) {
+        return;
+    }
+
+    std::unique_ptr<juce::XmlElement> xml(
+        juce::AudioProcessor::getXmlFromBinary(data, sizeInBytes));
+    if (xml == nullptr || !xml->hasTagName("MixingDoctorTrackState")) {
+        return;
+    }
+
+    const int ver = xml->getIntAttribute("version", 1);
+    if (ver != 1) {
+        return;
+    }
+
+    const int grp = xml->getIntAttribute("sessionGroup", 1);
+    sessionGroupOut = (grp >= 1 && grp <= 4) ? static_cast<uint16_t>(grp) : uint16_t{1};
+
+    const juce::String uidStr = xml->getStringAttribute("persistentTrackUid");
+    if (uidStr.isNotEmpty()) {
+        if (const auto parsed = Uuid::fromString(uidStr.toStdString())) {
+            if (!parsed->isNull()) {
+                persistentUidOut = *parsed;
+                hasUidOut = true;
+            }
+        }
+    }
+}
+
+inline void saveMasterStateXml(juce::MemoryBlock& destData, uint16_t sessionGroupId) {
+    juce::ValueTree state("MixingDoctorMasterState");
+    state.setProperty("version", 1, nullptr);
+    state.setProperty("sessionGroup", static_cast<int>(std::clamp<uint16_t>(sessionGroupId, 1, 4)), nullptr);
+
+    if (auto xml = state.createXml()) {
+        juce::AudioProcessor::copyXmlToBinary(*xml, destData);
+    }
+}
+
+inline void loadMasterStateXml(const void* data,
+                               int sizeInBytes,
+                               uint16_t& sessionGroupOut) {
+    sessionGroupOut = 1;
+
+    if (data == nullptr || sizeInBytes <= 0) {
+        return;
+    }
+
+    std::unique_ptr<juce::XmlElement> xml(
+        juce::AudioProcessor::getXmlFromBinary(data, sizeInBytes));
+    if (xml == nullptr || !xml->hasTagName("MixingDoctorMasterState")) {
+        return;
+    }
+
+    const int ver = xml->getIntAttribute("version", 1);
+    if (ver != 1) {
+        return;
+    }
+
+    const int grp = xml->getIntAttribute("sessionGroup", 1);
+    sessionGroupOut = (grp >= 1 && grp <= 4) ? static_cast<uint16_t>(grp) : uint16_t{1};
+}
+
+} // namespace md::plugin
+
+================================================================================
+[6a. TrackPluginProcessor.cpp] MixingDoctor/plugins/track/TrackPluginProcessor.cpp (229 lines)
+================================================================================
+#include "TrackPluginProcessor.hpp"
+#include "TrackPluginEditor.hpp"
+
+#include <algorithm>
+
+namespace md::plugin {
+
+namespace {
+constexpr auto kDefaultStartupGracePeriod = std::chrono::milliseconds(200);
+} // namespace
+
+TrackPluginProcessor::TrackPluginProcessor()
+    : AudioProcessor(BusesProperties()
+                         .withInput("Input", juce::AudioChannelSet::stereo(), true)
+                         .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
+      constructedAt_(std::chrono::steady_clock::now()),
+      handle_(std::make_shared<ProcessorHandle<TrackPluginProcessor>>()) {
+    sessionGroupParam_ = new juce::AudioParameterInt(
+        juce::ParameterID{"sessionGroup", 1},
+        "Session Group",
+        1,
+        4,
+        1);
+    addParameter(sessionGroupParam_);
+
+    setLatencySamples(0);
+
+    handle_->owner = this;
+    timerBridge_ = std::make_shared<SafeProcessorTimer<TrackPluginProcessor>>(handle_);
+    // Wait briefly for host setStateInformation() before falling back to default Group 1
+    timerBridge_->startOnMessageThreadOrAsync(50, timerBridge_);
+}
+
+TrackPluginProcessor::~TrackPluginProcessor() {
+    {
+        std::lock_guard<std::mutex> lock(handle_->mutex);
+        handle_->owner = nullptr;
+    }
+    timerBridge_->stopSafely(timerBridge_);
+    runtime_.release();
+    runtime_.stop();
+}
+
+const juce::String TrackPluginProcessor::getName() const {
+    return JucePlugin_Name;
+}
+
+bool TrackPluginProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const {
+    const auto& mainIn = layouts.getMainInputChannelSet();
+    const auto& mainOut = layouts.getMainOutputChannelSet();
+
+    if (mainOut != mainIn) {
+        return false;
+    }
+    return mainOut == juce::AudioChannelSet::mono() ||
+           mainOut == juce::AudioChannelSet::stereo();
+}
+
+void TrackPluginProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
+    setLatencySamples(0);
+    const std::size_t ch = static_cast<std::size_t>(std::clamp(getTotalNumInputChannels(), 1, 2));
+    const std::size_t blk = static_cast<std::size_t>(std::max(samplesPerBlock, 64));
+    runtime_.prepare(sampleRate, ch, blk);
+}
+
+void TrackPluginProcessor::releaseResources() {
+    runtime_.release();
+}
+
+void TrackPluginProcessor::processBlock(juce::AudioBuffer<float>& buffer,
+                                        juce::MidiBuffer& midiMessages) {
+    juce::ignoreUnused(midiMessages);
+    // Bit-transparent pass-through: NEVER modify audio buffer contents.
+    const std::size_t numCh = static_cast<std::size_t>(std::max(0, buffer.getNumChannels()));
+    const std::size_t numSamples = static_cast<std::size_t>(std::max(0, buffer.getNumSamples()));
+    runtime_.tapAudioFloat(buffer.getArrayOfReadPointers(),
+                           numCh,
+                           numSamples,
+                           capturePlayhead(getPlayHead()),
+                           false);
+}
+
+void TrackPluginProcessor::processBlock(juce::AudioBuffer<double>& buffer,
+                                        juce::MidiBuffer& midiMessages) {
+    juce::ignoreUnused(midiMessages);
+    // Bit-transparent 64-bit pass-through: NEVER modify audio buffer contents.
+    const std::size_t numCh = static_cast<std::size_t>(std::max(0, buffer.getNumChannels()));
+    const std::size_t numSamples = static_cast<std::size_t>(std::max(0, buffer.getNumSamples()));
+    runtime_.tapAudioDouble(buffer.getArrayOfReadPointers(),
+                            numCh,
+                            numSamples,
+                            capturePlayhead(getPlayHead()),
+                            false);
+}
+
+void TrackPluginProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer,
+                                                juce::MidiBuffer& midiMessages) {
+    juce::ignoreUnused(midiMessages);
+    const std::size_t numCh = static_cast<std::size_t>(std::max(0, buffer.getNumChannels()));
+    const std::size_t numSamples = static_cast<std::size_t>(std::max(0, buffer.getNumSamples()));
+    runtime_.tapAudioFloat(buffer.getArrayOfReadPointers(),
+                           numCh,
+                           numSamples,
+                           capturePlayhead(getPlayHead()),
+                           true);
+}
+
+void TrackPluginProcessor::processBlockBypassed(juce::AudioBuffer<double>& buffer,
+                                                juce::MidiBuffer& midiMessages) {
+    juce::ignoreUnused(midiMessages);
+    const std::size_t numCh = static_cast<std::size_t>(std::max(0, buffer.getNumChannels()));
+    const std::size_t numSamples = static_cast<std::size_t>(std::max(0, buffer.getNumSamples()));
+    runtime_.tapAudioDouble(buffer.getArrayOfReadPointers(),
+                            numCh,
+                            numSamples,
+                            capturePlayhead(getPlayHead()),
+                            true);
+}
+
+void TrackPluginProcessor::updateTrackProperties(const TrackProperties& properties) {
+    const bool hasName = properties.name.has_value() && properties.name->isNotEmpty();
+    const std::string name = hasName ? properties.name->toStdString() : std::string{};
+    const bool hasColour = properties.colourARGB.has_value();
+    const uint32_t colour = hasColour ? *properties.colourARGB : 0xFF5A6578u;
+    runtime_.setTrackMetadata(name, hasName, colour, hasColour);
+}
+
+void TrackPluginProcessor::getStateInformation(juce::MemoryBlock& destData) {
+    uint16_t grp = 1;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (hasPendingParamSync_) {
+            grp = pendingGroup_;
+        } else {
+            grp = static_cast<uint16_t>(std::clamp(sessionGroupParam_->get(), 1, 4));
+        }
+    }
+    saveTrackStateXml(destData, grp, runtime_.persistentTrackUid());
+}
+
+void TrackPluginProcessor::setStateInformation(const void* data, int sizeInBytes) {
+    uint16_t loadedGroup = 1;
+    Uuid loadedUid{};
+    bool hasUid = false;
+    loadTrackStateXml(data, sizeInBytes, loadedGroup, loadedUid, hasUid);
+
+    if (hasUid) {
+        runtime_.setPersistentTrackUid(loadedUid);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        pendingGroup_ = loadedGroup;
+        hasPendingParamSync_ = true;
+        stateRestored_ = true;
+        appliedGroup_ = loadedGroup;
+        if (!runtimeStarted_) {
+            runtimeStarted_ = true;
+            runtime_.start(loadedGroup);
+        } else {
+            runtime_.setSessionGroup(loadedGroup);
+        }
+    }
+
+    if (auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+        mm != nullptr && mm->isThisTheMessageThread()) {
+        applyPendingStateOnMessageThread();
+    } else if (mm != nullptr) {
+        auto h = handle_;
+        juce::MessageManager::callAsync([h] {
+            std::lock_guard<std::mutex> lock(h->mutex);
+            if (h->owner != nullptr) {
+                h->owner->applyPendingStateOnMessageThread();
+            }
+        });
+    }
+}
+
+void TrackPluginProcessor::applyPendingStateOnMessageThread() {
+    uint16_t groupToApply = 1;
+    bool shouldApplyParam = false;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (hasPendingParamSync_) {
+            groupToApply = pendingGroup_;
+            hasPendingParamSync_ = false;
+            shouldApplyParam = true;
+        }
+    }
+    if (shouldApplyParam && sessionGroupParam_ != nullptr) {
+        *sessionGroupParam_ = static_cast<int>(groupToApply);
+    }
+}
+
+void TrackPluginProcessor::onTimerTick() {
+    applyPendingStateOnMessageThread();
+
+    const uint16_t paramGroup = static_cast<uint16_t>(std::clamp(sessionGroupParam_->get(), 1, 4));
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (!runtimeStarted_) {
+            const bool graceElapsed =
+                (std::chrono::steady_clock::now() - constructedAt_) >= kDefaultStartupGracePeriod;
+            if (stateRestored_ || paramGroup != 1u || graceElapsed) {
+                const uint16_t initialGroup = stateRestored_ ? pendingGroup_ : paramGroup;
+                appliedGroup_ = initialGroup;
+                runtimeStarted_ = true;
+                runtime_.start(initialGroup);
+            }
+        } else if (!hasPendingParamSync_ && paramGroup != appliedGroup_) {
+            appliedGroup_ = paramGroup;
+            runtime_.setSessionGroup(paramGroup);
+        }
+    }
+
+    if (runtime_.consumeUidReassignedFlag()) {
+        updateHostDisplay(ChangeDetails{}.withNonParameterStateChanged(true));
+    }
+}
+
+juce::AudioProcessorEditor* TrackPluginProcessor::createEditor() {
+    return new TrackPluginEditor(*this);
+}
+
+} // namespace md::plugin
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() {
+    return new md::plugin::TrackPluginProcessor();
+}
+
+================================================================================
+[6b. MasterPluginProcessor.cpp] MixingDoctor/plugins/master/MasterPluginProcessor.cpp (209 lines)
+================================================================================
+#include "MasterPluginProcessor.hpp"
+#include "MasterPluginEditor.hpp"
+
+#include <algorithm>
+
+namespace md::plugin {
+
+namespace {
+constexpr auto kDefaultStartupGracePeriod = std::chrono::milliseconds(200);
+} // namespace
+
+MasterPluginProcessor::MasterPluginProcessor()
+    : AudioProcessor(BusesProperties()
+                         .withInput("Input", juce::AudioChannelSet::stereo(), true)
+                         .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
+      constructedAt_(std::chrono::steady_clock::now()),
+      handle_(std::make_shared<ProcessorHandle<MasterPluginProcessor>>()) {
+    sessionGroupParam_ = new juce::AudioParameterInt(
+        juce::ParameterID{"sessionGroup", 1},
+        "Session Group",
+        1,
+        4,
+        1);
+    addParameter(sessionGroupParam_);
+
+    setLatencySamples(0);
+
+    handle_->owner = this;
+    timerBridge_ = std::make_shared<SafeProcessorTimer<MasterPluginProcessor>>(handle_);
+    // Wait briefly for host setStateInformation() before binding default Group 1
+    timerBridge_->startOnMessageThreadOrAsync(50, timerBridge_);
+}
+
+MasterPluginProcessor::~MasterPluginProcessor() {
+    {
+        std::lock_guard<std::mutex> lock(handle_->mutex);
+        handle_->owner = nullptr;
+    }
+    timerBridge_->stopSafely(timerBridge_);
+    runtime_.release();
+    runtime_.stop();
+}
+
+const juce::String MasterPluginProcessor::getName() const {
+    return JucePlugin_Name;
+}
+
+bool MasterPluginProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const {
+    const auto& mainIn = layouts.getMainInputChannelSet();
+    const auto& mainOut = layouts.getMainOutputChannelSet();
+
+    if (mainOut != mainIn) {
+        return false;
+    }
+    return mainOut == juce::AudioChannelSet::mono() ||
+           mainOut == juce::AudioChannelSet::stereo();
+}
+
+void MasterPluginProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
+    setLatencySamples(0);
+    const std::size_t ch = static_cast<std::size_t>(std::clamp(getTotalNumInputChannels(), 1, 2));
+    const std::size_t blk = static_cast<std::size_t>(std::max(samplesPerBlock, 64));
+    runtime_.prepare(sampleRate, ch, blk);
+}
+
+void MasterPluginProcessor::releaseResources() {
+    runtime_.release();
+}
+
+void MasterPluginProcessor::processBlock(juce::AudioBuffer<float>& buffer,
+                                         juce::MidiBuffer& midiMessages) {
+    juce::ignoreUnused(midiMessages);
+    // Bit-transparent pass-through: NEVER modify audio buffer contents.
+    const std::size_t numCh = static_cast<std::size_t>(std::max(0, buffer.getNumChannels()));
+    const std::size_t numSamples = static_cast<std::size_t>(std::max(0, buffer.getNumSamples()));
+    runtime_.tapAudioFloat(buffer.getArrayOfReadPointers(),
+                           numCh,
+                           numSamples,
+                           capturePlayhead(getPlayHead()),
+                           false);
+}
+
+void MasterPluginProcessor::processBlock(juce::AudioBuffer<double>& buffer,
+                                         juce::MidiBuffer& midiMessages) {
+    juce::ignoreUnused(midiMessages);
+    // Bit-transparent 64-bit pass-through: NEVER modify audio buffer contents.
+    const std::size_t numCh = static_cast<std::size_t>(std::max(0, buffer.getNumChannels()));
+    const std::size_t numSamples = static_cast<std::size_t>(std::max(0, buffer.getNumSamples()));
+    runtime_.tapAudioDouble(buffer.getArrayOfReadPointers(),
+                            numCh,
+                            numSamples,
+                            capturePlayhead(getPlayHead()),
+                            false);
+}
+
+void MasterPluginProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer,
+                                                 juce::MidiBuffer& midiMessages) {
+    juce::ignoreUnused(midiMessages);
+    const std::size_t numCh = static_cast<std::size_t>(std::max(0, buffer.getNumChannels()));
+    const std::size_t numSamples = static_cast<std::size_t>(std::max(0, buffer.getNumSamples()));
+    runtime_.tapAudioFloat(buffer.getArrayOfReadPointers(),
+                           numCh,
+                           numSamples,
+                           capturePlayhead(getPlayHead()),
+                           true);
+}
+
+void MasterPluginProcessor::processBlockBypassed(juce::AudioBuffer<double>& buffer,
+                                                 juce::MidiBuffer& midiMessages) {
+    juce::ignoreUnused(midiMessages);
+    const std::size_t numCh = static_cast<std::size_t>(std::max(0, buffer.getNumChannels()));
+    const std::size_t numSamples = static_cast<std::size_t>(std::max(0, buffer.getNumSamples()));
+    runtime_.tapAudioDouble(buffer.getArrayOfReadPointers(),
+                            numCh,
+                            numSamples,
+                            capturePlayhead(getPlayHead()),
+                            true);
+}
+
+void MasterPluginProcessor::getStateInformation(juce::MemoryBlock& destData) {
+    uint16_t grp = 1;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (hasPendingParamSync_) {
+            grp = pendingGroup_;
+        } else {
+            grp = static_cast<uint16_t>(std::clamp(sessionGroupParam_->get(), 1, 4));
+        }
+    }
+    saveMasterStateXml(destData, grp);
+}
+
+void MasterPluginProcessor::setStateInformation(const void* data, int sizeInBytes) {
+    uint16_t loadedGroup = 1;
+    loadMasterStateXml(data, sizeInBytes, loadedGroup);
+
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        pendingGroup_ = loadedGroup;
+        hasPendingParamSync_ = true;
+        stateRestored_ = true;
+        appliedGroup_ = loadedGroup;
+        if (!runtimeStarted_) {
+            runtimeStarted_ = true;
+            (void)runtime_.start(loadedGroup);
+        } else {
+            (void)runtime_.setSessionGroup(loadedGroup);
+        }
+    }
+
+    if (auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+        mm != nullptr && mm->isThisTheMessageThread()) {
+        applyPendingStateOnMessageThread();
+    } else if (mm != nullptr) {
+        auto h = handle_;
+        juce::MessageManager::callAsync([h] {
+            std::lock_guard<std::mutex> lock(h->mutex);
+            if (h->owner != nullptr) {
+                h->owner->applyPendingStateOnMessageThread();
+            }
+        });
+    }
+}
+
+void MasterPluginProcessor::applyPendingStateOnMessageThread() {
+    uint16_t groupToApply = 1;
+    bool shouldApplyParam = false;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (hasPendingParamSync_) {
+            groupToApply = pendingGroup_;
+            hasPendingParamSync_ = false;
+            shouldApplyParam = true;
+        }
+    }
+    if (shouldApplyParam && sessionGroupParam_ != nullptr) {
+        *sessionGroupParam_ = static_cast<int>(groupToApply);
+    }
+}
+
+void MasterPluginProcessor::onTimerTick() {
+    applyPendingStateOnMessageThread();
+
+    const uint16_t paramGroup = static_cast<uint16_t>(std::clamp(sessionGroupParam_->get(), 1, 4));
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (!runtimeStarted_) {
+        const bool graceElapsed =
+            (std::chrono::steady_clock::now() - constructedAt_) >= kDefaultStartupGracePeriod;
+        if (stateRestored_ || paramGroup != 1u || graceElapsed) {
+            const uint16_t initialGroup = stateRestored_ ? pendingGroup_ : paramGroup;
+            appliedGroup_ = initialGroup;
+            runtimeStarted_ = true;
+            (void)runtime_.start(initialGroup);
+        }
+    } else if (!hasPendingParamSync_ && paramGroup != appliedGroup_) {
+        appliedGroup_ = paramGroup;
+        (void)runtime_.setSessionGroup(paramGroup);
+    }
+}
+
+juce::AudioProcessorEditor* MasterPluginProcessor::createEditor() {
+    return new MasterPluginEditor(*this);
+}
+
+} // namespace md::plugin
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() {
+    return new md::plugin::MasterPluginProcessor();
+}
+

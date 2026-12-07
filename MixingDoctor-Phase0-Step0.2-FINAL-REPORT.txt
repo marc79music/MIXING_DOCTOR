@@ -1,0 +1,297 @@
+================================================================================
+MIXING DOCTOR — PHASE 0 STEP 0.2 FINAL TECHNICAL REPORT
+================================================================================
+Project Name : MIXING DOCTOR
+Phase        : Phase 0 — Step 0.2 (AF_UNIX IPC, SessionRegistry & Multi-Process Tests)
+Generated At : 2026-12-04 10:30:57 UTC (2026-12-04 02:30:57 -08:00)
+Environment  : Linux localhost 4.19.0-gvisor #1 SMP x86_64 GNU/Linux (2 vCPUs)
+Compiler     : g++ (Debian 12.2.0-14+deb12u1) 12.2.0
+
+--------------------------------------------------------------------------------
+1. IMPLEMENTATION SUMMARY
+--------------------------------------------------------------------------------
+Phase 0 Step 0.2 implements the inter-process telemetry transport and central
+session registry on top of the verified Step 0.1 MixingDoctorCore foundation
+(Protocol, UUIDv4, lock-free planar SPSC ring buffer, stereo-safe BasicAnalyzer).
+
+All IPC and session management logic runs strictly outside any real-time audio
+thread. AUv2 plugin wrappers (TRACK / MASTER) and JUCE UI remain deferred to
+Step 0.3 as planned.
+
+--------------------------------------------------------------------------------
+2. ARCHITECTURE AND COMMUNICATION DESIGN
+--------------------------------------------------------------------------------
+- Transport Abstraction (`core/include/md/ITelemetryTransport.hpp`):
+  Defines `ITelemetryServerTransport` and `ITelemetryClientTransport` so the
+  registry and upcoming AU plugins remain decoupled from OS IPC primitives
+  (allowing future AUv3 App Group migration without DSP or protocol changes).
+
+- Non-RT AF_UNIX Transport (`core/include/md/UdsTransport.hpp`, `.cpp`):
+  * Uses `AF_UNIX` `SOCK_STREAM` non-blocking (`O_NONBLOCK`, `FD_CLOEXEC`)
+    sockets with `poll()` (25 ms bounded timeout) and cooperative `stop()` +
+    `join()` shutdown.
+  * Socket Path Strategy (`resolveAndPrepareSocketPaths`): probes `/tmp/md_<uid>`,
+    `~/Library/Caches/md` (macOS) / `~/.cache/md` (Linux), and
+    `_CS_DARWIN_USER_TEMP_DIR/md` (macOS), enforcing `sun_path` bounds,
+    symlink rejection via `lstat()`, `0700` directory ownership, and `0600`
+    socket permissions.
+  * Crash Recovery & Single-Project Arbitration: acquires exclusive non-blocking
+    `flock(LOCK_EX | LOCK_NB)` on `g<N>.lock`. If held by another live server,
+    returns `TransportBindStatus::GroupConflict`. If acquired, safely unlinks
+    any leftover stale socket before `bind()`.
+  * Peer Credential & Signal Safety: verifies peer UID on `accept()` via
+    `getpeereid()` (macOS) / `getsockopt(SO_PEERCRED)` (Linux), and disables
+    `SIGPIPE` (`SO_NOSIGPIPE` on macOS, `MSG_NOSIGNAL` on Linux).
+  * Framing & Auto-Reconnect: validates `kProtocolMagic` (`0x4D444F43`),
+    `kProtocolVersion` (`1`), and `payloadBytes <= 4096`. `UdsClient` runs a
+    non-blocking reconnect loop (`Disconnected -> Connecting -> Connected ->
+    Reconnecting`) with configurable backoff and bounded TX queues.
+
+- Central Session Registry (`core/include/md/SessionRegistry.hpp`, `.cpp`):
+  * Manages 3-tier track identity (`runtimeInstanceId`, `persistentTrackUid`,
+    and host metadata with `"Track <shortHex>"` fallback when track name is
+    missing).
+  * Duplicate UID Resolution: if two live `runtimeInstanceId`s register the
+    same `persistentTrackUid`, the first registered live owner keeps it and the
+    newer instance receives `MasterControlAckPayloadV1` with
+    `kReassignPersistentUid` and a newly minted UUIDv4.
+  * Reload Preservation: when a prior connection closes cleanly (`EOF` or
+    `Disconnect`), its claim is released immediately so reloading the project
+    restores the saved `persistentTrackUid` without rotation.
+  * Stale Pruning & Name Disambiguation: `pruneStale()` removes tracks silent
+    past `2.5 s` (`2,500,000,000 ns`); `snapshot()` appends `#1`, `#2`, ...
+    when multiple live tracks share an identical display name.
+
+--------------------------------------------------------------------------------
+3. COMPLETE LIST OF SOURCE FILES IN MIXINGDOCTOR-PHASE0-STEP0.2.ZIP (28 FILES)
+--------------------------------------------------------------------------------
+Build & Configuration:
+  MixingDoctor/CMakeLists.txt                            (1,377 B) [Modified]
+  MixingDoctor/cmake/FetchJuce.cmake                     (  732 B) [Step 0.1]
+  MixingDoctor/scripts/build_step0_1.sh                  (  543 B) [Step 0.1]
+  MixingDoctor/scripts/build_step0_2.sh                  (  593 B) [Created]
+  MixingDoctor/scripts/package_zip.sh                    (  917 B) [Modified]
+
+Core Library (`MixingDoctorCore`):
+  MixingDoctor/core/include/md/Protocol.hpp              (3,779 B) [Step 0.1]
+  MixingDoctor/core/include/md/Uuid.hpp                  (  694 B) [Step 0.1]
+  MixingDoctor/core/src/Uuid.cpp                         (3,269 B) [Step 0.1]
+  MixingDoctor/core/include/md/SpscAudioRingBuffer.hpp   (10,302 B) [Modified in Final 0.1]
+  MixingDoctor/core/include/md/BasicAnalyzer.hpp         (2,877 B) [Step 0.1]
+  MixingDoctor/core/src/BasicAnalyzer.cpp                (8,695 B) [Step 0.1]
+  MixingDoctor/core/include/md/ITelemetryTransport.hpp   (2,365 B) [Created]
+  MixingDoctor/core/include/md/UdsTransport.hpp          (5,000 B) [Created]
+  MixingDoctor/core/src/UdsTransport.cpp                 (27,049 B) [Created]
+  MixingDoctor/core/include/md/SessionRegistry.hpp       (3,649 B) [Created]
+  MixingDoctor/core/src/SessionRegistry.cpp              (12,579 B) [Created]
+
+Automated Tests:
+  MixingDoctor/tests/CMakeLists.txt                      (1,505 B) [Modified]
+  MixingDoctor/tests/TestHarness.hpp                     (7,652 B) [Step 0.1]
+  MixingDoctor/tests/test_protocol_layout.cpp            (3,110 B) [Step 0.1]
+  MixingDoctor/tests/test_uuid.cpp                       (1,297 B) [Step 0.1]
+  MixingDoctor/tests/test_spsc_ring_buffer.cpp           (11,116 B) [Step 0.1]
+  MixingDoctor/tests/test_basic_analyzer.cpp             (7,589 B) [Step 0.1]
+  MixingDoctor/tests/test_session_registry.cpp           (7,338 B) [Created]
+  MixingDoctor/tests/test_uds_transport.cpp              (6,276 B) [Created]
+  MixingDoctor/tests/sim_track_client.cpp                (7,651 B) [Created]
+  MixingDoctor/tests/test_ipc_multiprocess.cpp           (9,878 B) [Created]
+
+Documentation:
+  MixingDoctor/README.md                                 (1,720 B) [Modified]
+  MixingDoctor/docs/PHASE0_STEP0_2.md                    (2,414 B) [Created]
+
+--------------------------------------------------------------------------------
+4. EXACT BUILD COMMANDS EXECUTED
+--------------------------------------------------------------------------------
+Note: `cmake` and `clang++` are not installed in this Linux container; all tests
+were compiled and executed directly via `g++`:
+
+Release (-O2) Strict Build:
+  CORE_SRCS="MixingDoctor/core/src/Uuid.cpp MixingDoctor/core/src/BasicAnalyzer.cpp MixingDoctor/core/src/UdsTransport.cpp MixingDoctor/core/src/SessionRegistry.cpp"
+  for t in test_protocol_layout test_uuid test_spsc_ring_buffer test_basic_analyzer test_session_registry test_uds_transport sim_track_client; do
+    g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Werror -IMixingDoctor/core/include -IMixingDoctor/tests -pthread \
+      $CORE_SRCS MixingDoctor/tests/${t}.cpp -o MixingDoctor/build_manual/${t}
+  done
+  g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Werror -IMixingDoctor/core/include -IMixingDoctor/tests -pthread \
+    -DMD_SIM_CLIENT_PATH="$(pwd)/MixingDoctor/build_manual/sim_track_client" \
+    $CORE_SRCS MixingDoctor/tests/test_ipc_multiprocess.cpp -o MixingDoctor/build_manual/test_ipc_multiprocess
+
+Release (-O3) Strict Build:
+  Same commands as above with `-O3` replacing `-O2`.
+
+UndefinedBehaviorSanitizer Build:
+  Same commands as above with `-O1 -g -fsanitize=undefined` (all 7 test targets
+  including `sim_track_client` and `test_ipc_multiprocess`).
+
+ThreadSanitizer Build:
+  g++ -std=c++20 -O1 -g -fsanitize=thread -Wall -Wextra -Wpedantic -Wconversion -Werror \
+    -IMixingDoctor/core/include -IMixingDoctor/tests -pthread \
+    $CORE_SRCS MixingDoctor/tests/${t}.cpp -o MixingDoctor/build_manual/${t}_tsan
+  (Executed for `test_spsc_ring_buffer`, `test_session_registry`, `test_uds_transport`.)
+
+Recommended macOS / CMake Build Command:
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+  cmake --build build --parallel
+  ctest --test-dir build --output-on-failure
+
+--------------------------------------------------------------------------------
+5. COMPILER VERSIONS
+--------------------------------------------------------------------------------
+- Executed : g++ (Debian 12.2.0-14+deb12u1) 12.2.0
+- Clang    : NOT INSTALLED in container (`which clang++` -> not found)
+- CMake    : NOT INSTALLED in container (`which cmake` -> not found)
+
+--------------------------------------------------------------------------------
+6. UNIT TEST RESULTS (EXECUTED)
+--------------------------------------------------------------------------------
+Under GCC 12.2.0 `-std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Werror`:
+  test_protocol_layout   : PASS (-O2 and -O3)
+  test_uuid              : PASS (-O2 and -O3)
+  test_spsc_ring_buffer  : PASS (-O2 and -O3)
+  test_basic_analyzer    : PASS (-O2 and -O3)
+  test_session_registry  : PASS (-O2 and -O3)
+  test_uds_transport     : PASS (-O2 and -O3)
+
+Note on test correction during validation:
+  An initial UBSan run caught a race assumption in `test_uds_transport.cpp`
+  where two clients started concurrently could connect in either order; the
+  test was updated to assert `totalAcks >= 2 && totalReassigned == 1` across
+  both clients regardless of connect order, after which all runs passed.
+
+--------------------------------------------------------------------------------
+7. MULTIPROCESS INTEGRATION TEST RESULTS & MAX TRACK PROCESSES TESTED
+--------------------------------------------------------------------------------
+Test binary : `test_ipc_multiprocess` spawning real OS child processes
+              (`fork()` + `execv()`) executing `sim_track_client`.
+Max simultaneous TRACK processes tested : 64 simultaneous OS processes (unique PIDs).
+
+Subtests verified in `test_ipc_multiprocess`:
+  1. Duplicate `persistentTrackUid` across 2 separate OS processes:
+     PASS — 2 distinct `runtimeInstanceId`s, 2 distinct `hostPid`s, 2 distinct
+     reassigned `persistentTrackUid`s, disambiguated `"Vocal #1"` / `"Vocal #2"`.
+  2. `SIGKILL` crash recovery + Master restart & auto-reconnect (8 OS processes):
+     PASS — 4 killed processes pruned cleanly on `EOF`; 4 surviving processes
+     reconnected automatically after `UdsServer` stop/restart and resumed frames.
+  3. 64 simultaneous TRACK processes @ 48 kHz stereo, 15 Hz `TrackFeaturePayloadV1`:
+     PASS (-O2, -O3, and UBSan).
+
+--------------------------------------------------------------------------------
+8. SANITIZER RESULTS
+--------------------------------------------------------------------------------
+UndefinedBehaviorSanitizer (`-fsanitize=undefined`):
+  test_protocol_layout   : PASS
+  test_uuid              : PASS
+  test_spsc_ring_buffer  : PASS
+  test_basic_analyzer    : PASS
+  test_session_registry  : PASS
+  test_uds_transport     : PASS
+  test_ipc_multiprocess  : PASS (64 child processes)
+
+ThreadSanitizer (`-fsanitize=thread`):
+  test_spsc_ring_buffer  : PASS
+  test_session_registry  : PASS
+  test_uds_transport     : PASS
+
+AddressSanitizer (`-fsanitize=address`):
+  NOT RUN (omitted in favor of `AllocationGuard` global `operator new` hooks on
+  RT tests + UBSan + TSan; can be run via `-DCMAKE_CXX_FLAGS="-fsanitize=address"`).
+
+--------------------------------------------------------------------------------
+9. MEASURED PERFORMANCE RESULTS (WITH CONDITIONS)
+--------------------------------------------------------------------------------
+Measurement Conditions:
+  Host OS   : Linux localhost 4.19.0-gvisor x86_64 (2 vCPUs, containerized)
+  Workload  : 64 simultaneous `sim_track_client` OS processes, each generating
+              48 kHz stereo audio in 512-sample blocks, running `SpscAudioRingBuffer`
+              + `BasicAnalyzer` (2048-pt FFT), and streaming 128-byte
+              `TrackFeaturePayloadV1` frames at ~15 Hz over `AF_UNIX` for ~1.7 s.
+  Master CPU measured via `getrusage(RUSAGE_SELF)` (user + system time).
+
+Actual Measured Results:
+  - GCC -O2 run:
+      tracks=64, unique_pids=64, wall_sec=1.69723,
+      total_feature_frames=1261 (avg 19.7031 frames/track),
+      measured_rx_KB_per_sec=92.872 KB/s,
+      master_cpu_sec=0.11 s (6.481% of 1 vCPU),
+      dropped_audio_samples=0
+  - GCC -O3 run:
+      tracks=64, unique_pids=64, wall_sec=1.73180,
+      total_feature_frames=1281 (avg 20.0156 frames/track),
+      measured_rx_KB_per_sec=92.462 KB/s,
+      master_cpu_sec=0.11 s (6.352% of 1 vCPU),
+      dropped_audio_samples=0
+  - GCC UBSan run:
+      tracks=64, unique_pids=64, wall_sec=1.79235,
+      total_feature_frames=1326 (avg 20.7188 frames/track),
+      measured_rx_KB_per_sec=92.476 KB/s,
+      master_cpu_sec=0.11 s (6.137% of 1 vCPU),
+      dropped_audio_samples=0
+
+--------------------------------------------------------------------------------
+10. KNOWN BUGS AND LIMITATIONS
+--------------------------------------------------------------------------------
+1. `AllocationGuard` (`tests/TestHarness.hpp`) intercepts C++ global
+   `operator new` / `operator new[]` (including aligned and `nothrow` overloads)
+   but does not intercept direct C `malloc()` / `calloc()` / `realloc()` calls.
+2. In `UdsServer::sendToConnection()` / `UdsClient::sendPacket()`, the non-RT
+   `worker_` polls every `<= 25 ms` (rather than waking immediately on an extra
+   event pipe), which keeps code simple and bounded (`<= 25 ms` worst-case
+   control/Ack dispatch latency) and is trivial to optimize later if needed.
+3. Phase 0 supports one active Logic Pro project per macOS user session
+   (`flock()` enforces `GroupConflict` if a second Master starts on Group 1).
+4. `sim_track_client` uses `std::this_thread::sleep_for(10ms)` to approximate
+   audio cadence on Linux; real CoreAudio / Logic Pro callback timing is not
+   present in this test harness.
+
+--------------------------------------------------------------------------------
+11. TESTS NOT PERFORMED AND REASONS
+--------------------------------------------------------------------------------
+- CMake + CTest build & execution         : NOT RUN (`cmake` / `ctest` not installed in container).
+- Clang (`clang++` / AppleClang) build    : NOT RUN (`clang++` not installed in container).
+- GCC 14.2 build                          : NOT RUN (container provides GCC 12.2.0).
+- macOS `arm64` compilation & `auval`     : NOT RUN (Linux container; AU targets are Step 0.3).
+- Logic Pro 11 `AUHostingServiceXPC_arrow`: NOT RUN (requires Apple Silicon macOS).
+
+--------------------------------------------------------------------------------
+12. MACOS APPLE SILICON TESTS STILL REQUIRED
+--------------------------------------------------------------------------------
+1. Run `./scripts/build_step0_2.sh` on Apple Silicon macOS (`arm64`, AppleClang,
+   CMake + CTest) and confirm 7/7 CTest targets pass with `-Werror`.
+2. Verify `getpeereid()` peer UID check and `SO_NOSIGPIPE` behavior on macOS.
+3. In Step 0.3 (once AUv2 wrappers are added), verify inside Logic Pro 11 on
+   Apple Silicon which candidate path from `resolveAndPrepareSocketPaths()` is
+   shared and permitted inside `AUHostingServiceXPC_arrow` (`/tmp/md_<uid>` vs
+   `~/Library/Caches/md` vs `_CS_DARWIN_USER_TEMP_DIR`), and record `getpid()`
+   process topology across `TRACK` and `MASTER` instances.
+
+--------------------------------------------------------------------------------
+13. VERIFIED RESULTS VS. UNVERIFIED ASSUMPTIONS
+--------------------------------------------------------------------------------
+VERIFIED RESULTS (Executed & Observed):
+- Binary protocol sizes, offsets, alignments, and UUIDv4 generation/parsing.
+- Lock-free planar SPSC ring buffer concurrency, overflow dropping, zero-filling
+  of missing/null channels, and zero C++ heap allocations during push/pop.
+- Stereo-safe `BasicAnalyzer` (no opposite-polarity cancellation, calibrated dB).
+- `UdsServer` + `UdsClient` + `SessionRegistry` across 64 concurrent Linux OS
+  processes (`-O2`, `-O3`, UBSan) and TSan single-process concurrency tests.
+- `MixingDoctor-Phase0-Step0.2.zip` (28 files) CRC integrity via `zipfile.testzip()`.
+
+UNVERIFIED ASSUMPTIONS (Require Apple Silicon Mac / Logic Pro 11):
+- That `AUHostingServiceXPC_arrow` permits `AF_UNIX` `bind()`/`connect()` in one
+  of the resolved user-shared socket directories without Seatbelt denial.
+- Actual Apple Silicon `arm64` CPU utilization, `clang++` / GCC 14.2 builds,
+  `auval` validation, and Logic Pro 11 `.logicx` save/reopen behavior.
+
+--------------------------------------------------------------------------------
+14. FINAL ASSESSMENT OF STEP 0.2 READINESS
+--------------------------------------------------------------------------------
+Step 0.2 core IPC (`ITelemetryTransport`, `UdsTransport`), `SessionRegistry`,
+unit tests, and 64-process `AF_UNIX` stress tests are complete, compiled cleanly
+under GCC 12.2.0 (`-Werror`, `-O2`, `-O3`), and passed UBSan and TSan checks on
+Linux `x86_64`.
+
+Step 0.2 is READY for macOS CMake/CTest verification on Apple Silicon and ready
+to proceed to **Phase 0 Step 0.3** (JUCE AUv2 `TRACK` and `MASTER` wrappers,
+bit-transparency tests, `auval`, and Logic Pro 11 XPC socket-path verification).
+================================================================================

@@ -1,0 +1,376 @@
+#include "md/MasterRuntime.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <unistd.h>
+
+namespace md {
+
+namespace {
+
+constexpr std::size_t kDoubleChunkFrames = 512;
+constexpr std::size_t kDrainChunkFrames = 2048;
+constexpr int kMaintenanceTickMs = 66;
+
+struct AudioGateScope {
+    std::atomic<uint64_t>& gate;
+    ~AudioGateScope() noexcept { gate.fetch_sub(1u, std::memory_order_release); }
+};
+
+} // namespace
+
+MasterRuntime::MasterRuntime()
+    : serverPid_(static_cast<uint32_t>(::getpid())),
+      registry_(serverPid_) {
+    drainL_.assign(kDrainChunkFrames, 0.0f);
+    drainR_.assign(kDrainChunkFrames, 0.0f);
+    ring_.allocate(2, 32768);
+    analyzer_.prepare(48000.0, 2, 2048);
+
+    server_.setCallbacks(
+        [this](uint64_t connId, const RawPacket& pkt) {
+            totalPacketsReceived_.fetch_add(1u, std::memory_order_relaxed);
+            if (pkt.header.messageType == static_cast<uint16_t>(protocol::MessageType::FeatureFrame)) {
+                totalFeatureFramesReceived_.fetch_add(1u, std::memory_order_relaxed);
+            }
+            std::optional<protocol::MasterControlAckPayloadV1> reply;
+            if (registry_.handlePacket(connId, pkt, SessionRegistry::steadyNowNs(), reply) &&
+                reply.has_value()) {
+                (void)server_.sendToConnection(connId,
+                                               protocol::MessageType::MasterControlAck,
+                                               &*reply,
+                                               sizeof(*reply));
+            }
+        },
+        [this](uint64_t connId) { registry_.onConnectionClosed(connId); });
+
+    std::lock_guard<std::mutex> lock(snapshotMutex_);
+    cachedSnapshot_.serverPid = serverPid_;
+}
+
+MasterRuntime::~MasterRuntime() {
+    release();
+    stop();
+}
+
+TransportBindStatus MasterRuntime::start(uint16_t sessionGroupId, const std::string& overrideSocketDir) {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+    return startLocked(sessionGroupId, overrideSocketDir);
+}
+
+TransportBindStatus MasterRuntime::startLocked(uint16_t sessionGroupId,
+                                               const std::string& overrideSocketDir) {
+    stopLocked();
+
+    ipcState_.store(IpcLifecycleState::Starting, std::memory_order_release);
+
+    const uint16_t clamped = std::clamp<uint16_t>(sessionGroupId, 1, 4);
+    sessionGroupId_.store(clamped, std::memory_order_release);
+    overrideSocketDir_ = overrideSocketDir;
+
+    registry_.clear();
+    registry_.setServerPid(serverPid_);
+
+    const TransportBindStatus st = server_.start(clamped, overrideSocketDir_);
+    bindStatus_.store(st, std::memory_order_release);
+    serverStarted_.store(st == TransportBindStatus::Ok, std::memory_order_release);
+
+    if (st == TransportBindStatus::Ok) {
+        startWorker();
+        ipcState_.store(IpcLifecycleState::Running, std::memory_order_release);
+    } else {
+        ipcState_.store(IpcLifecycleState::Stopped, std::memory_order_release);
+    }
+
+    refreshSnapshot();
+    return st;
+}
+
+void MasterRuntime::stop() noexcept {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+    stopLocked();
+}
+
+void MasterRuntime::stopLocked() noexcept {
+    const IpcLifecycleState cur = ipcState_.load(std::memory_order_acquire);
+    if (cur == IpcLifecycleState::Stopped && !serverStarted_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    ipcState_.store(IpcLifecycleState::Stopping, std::memory_order_release);
+    stopWorker();
+    server_.stop();
+    serverStarted_.store(false, std::memory_order_release);
+    registry_.clear();
+    ipcState_.store(IpcLifecycleState::Stopped, std::memory_order_release);
+    refreshSnapshot();
+}
+
+TransportBindStatus MasterRuntime::setSessionGroup(uint16_t sessionGroupId) {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+    const uint16_t clamped = std::clamp<uint16_t>(sessionGroupId, 1, 4);
+    if (clamped == sessionGroupId_.load(std::memory_order_acquire) &&
+        ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running &&
+        serverStarted_.load(std::memory_order_acquire)) {
+        return bindStatus_.load(std::memory_order_acquire);
+    }
+    return startLocked(clamped, overrideSocketDir_);
+}
+
+void MasterRuntime::disableAudioGateAndWaitForProducers() noexcept {
+    audioGate_.fetch_and(~kAudioEnabledBit, std::memory_order_acq_rel);
+    while ((audioGate_.load(std::memory_order_acquire) & kAudioInFlightMask) != 0u) {
+        std::this_thread::yield();
+    }
+}
+
+void MasterRuntime::prepare(double sampleRate, std::size_t numChannels, std::size_t maxBlockSize) {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+
+    disableAudioGateAndWaitForProducers();
+    audioState_.store(AudioLifecycleState::Preparing, std::memory_order_release);
+
+    const double safeRate = (sampleRate > 1000.0) ? sampleRate : 48000.0;
+    const std::size_t safeCh = std::clamp<std::size_t>(numChannels, 1, 2);
+    const std::size_t minFrames =
+        std::max<std::size_t>(static_cast<std::size_t>(safeRate * 2.0),
+                              std::max<std::size_t>(maxBlockSize * 8u, 16384u));
+
+    {
+        std::lock_guard<std::mutex> dspLock(dspMutex_);
+        sampleRate_ = safeRate;
+        numChannels_ = safeCh;
+        ring_.allocate(safeCh, minFrames);
+        analyzer_.prepare(safeRate, safeCh, 2048);
+    }
+
+    audioState_.store(AudioLifecycleState::Prepared, std::memory_order_release);
+    audioGate_.fetch_or(kAudioEnabledBit, std::memory_order_release);
+
+    if (ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running) {
+        workerCv_.notify_all();
+    }
+}
+
+void MasterRuntime::release() noexcept {
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+    releaseLocked();
+}
+
+void MasterRuntime::releaseLocked() noexcept {
+    if (audioState_.load(std::memory_order_acquire) == AudioLifecycleState::Released) {
+        return;
+    }
+
+    audioState_.store(AudioLifecycleState::Releasing, std::memory_order_release);
+    disableAudioGateAndWaitForProducers();
+
+    {
+        std::lock_guard<std::mutex> dspLock(dspMutex_);
+        ring_.reset();
+        analyzer_.reset();
+    }
+
+    audioState_.store(AudioLifecycleState::Released, std::memory_order_release);
+}
+
+void MasterRuntime::tapAudioFloat(const float* const* channelPtrs,
+                                  std::size_t numChannels,
+                                  std::size_t numSamples,
+                                  const PlayheadSnapshot& playhead,
+                                  bool /*isBypassed*/) noexcept {
+    if ((audioGate_.load(std::memory_order_acquire) & kAudioEnabledBit) == 0u) {
+        return;
+    }
+    const uint64_t prev = audioGate_.fetch_add(1u, std::memory_order_acquire);
+    AudioGateScope scope{audioGate_};
+    if ((prev & kAudioEnabledBit) == 0u) {
+        return;
+    }
+    (void)ring_.pushBlock(channelPtrs, numChannels, numSamples, playhead);
+}
+
+void MasterRuntime::tapAudioDouble(const double* const* channelPtrs,
+                                   std::size_t numChannels,
+                                   std::size_t numSamples,
+                                   const PlayheadSnapshot& playhead,
+                                   bool /*isBypassed*/) noexcept {
+    if ((audioGate_.load(std::memory_order_acquire) & kAudioEnabledBit) == 0u) {
+        return;
+    }
+    const uint64_t prev = audioGate_.fetch_add(1u, std::memory_order_acquire);
+    AudioGateScope scope{audioGate_};
+    if ((prev & kAudioEnabledBit) == 0u) {
+        return;
+    }
+
+    if (numSamples == 0) {
+        (void)ring_.pushBlock(nullptr, 0, 0, playhead);
+        return;
+    }
+    if (channelPtrs == nullptr || numChannels == 0) {
+        return;
+    }
+
+    std::array<float, kDoubleChunkFrames> tmpL{};
+    std::array<float, kDoubleChunkFrames> tmpR{};
+    const std::size_t safeCh = std::min<std::size_t>(numChannels, 2);
+
+    std::size_t offset = 0;
+    while (offset < numSamples) {
+        const std::size_t chunk = std::min<std::size_t>(numSamples - offset, kDoubleChunkFrames);
+        const double* srcL = channelPtrs[0];
+        if (srcL != nullptr) {
+            for (std::size_t i = 0; i < chunk; ++i) {
+                tmpL[i] = static_cast<float>(srcL[offset + i]);
+            }
+        } else {
+            tmpL.fill(0.0f);
+        }
+
+        const float* ptrs[2] = {tmpL.data(), nullptr};
+        if (safeCh > 1) {
+            const double* srcR = channelPtrs[1];
+            if (srcR != nullptr) {
+                for (std::size_t i = 0; i < chunk; ++i) {
+                    tmpR[i] = static_cast<float>(srcR[offset + i]);
+                }
+            } else {
+                tmpR.fill(0.0f);
+            }
+            ptrs[1] = tmpR.data();
+        }
+
+        (void)ring_.pushBlock(ptrs, safeCh, chunk, playhead);
+        offset += chunk;
+    }
+}
+
+MasterUiSnapshot MasterRuntime::snapshot() const {
+    std::lock_guard<std::mutex> lock(snapshotMutex_);
+    return cachedSnapshot_;
+}
+
+TransportBindStatus MasterRuntime::lastBindStatus() const noexcept {
+    return bindStatus_.load(std::memory_order_acquire);
+}
+
+std::string MasterRuntime::resolvedSocketPath() const {
+    return server_.resolvedSocketPath();
+}
+
+uint16_t MasterRuntime::sessionGroupId() const noexcept {
+    return sessionGroupId_.load(std::memory_order_acquire);
+}
+
+IpcLifecycleState MasterRuntime::ipcState() const noexcept {
+    return ipcState_.load(std::memory_order_acquire);
+}
+
+AudioLifecycleState MasterRuntime::audioState() const noexcept {
+    return audioState_.load(std::memory_order_acquire);
+}
+
+void MasterRuntime::startWorker() {
+    std::lock_guard<std::mutex> lock(workerCvMutex_);
+    if (workerRunning_) {
+        return;
+    }
+    workerStop_ = false;
+    workerRunning_ = true;
+    worker_ = std::thread(&MasterRuntime::workerLoop, this);
+}
+
+void MasterRuntime::stopWorker() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(workerCvMutex_);
+        if (!workerRunning_) {
+            return;
+        }
+        workerStop_ = true;
+    }
+    workerCv_.notify_all();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    std::lock_guard<std::mutex> lock(workerCvMutex_);
+    workerRunning_ = false;
+}
+
+void MasterRuntime::workerLoop() {
+    float* drainPtrs[2] = {drainL_.data(), drainR_.data()};
+    auto lastPruneAt = std::chrono::steady_clock::now();
+
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(workerCvMutex_);
+            workerCv_.wait_for(lock, std::chrono::milliseconds(kMaintenanceTickMs), [this] {
+                return workerStop_;
+            });
+            if (workerStop_) {
+                break;
+            }
+        }
+
+        if (audioState_.load(std::memory_order_acquire) == AudioLifecycleState::Prepared) {
+            std::lock_guard<std::mutex> dspLock(dspMutex_);
+            if (audioState_.load(std::memory_order_acquire) == AudioLifecycleState::Prepared) {
+                for (;;) {
+                    const std::size_t popped =
+                        ring_.popBlock(drainPtrs, numChannels_, kDrainChunkFrames);
+                    if (popped == 0) {
+                        break;
+                    }
+                    const float* roPtrs[2] = {drainL_.data(), drainR_.data()};
+                    analyzer_.pushSamples(roPtrs, numChannels_, popped);
+                }
+            }
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastPruneAt >= std::chrono::milliseconds(250)) {
+            lastPruneAt = now;
+            (void)registry_.pruneStale(SessionRegistry::steadyNowNs());
+        }
+
+        refreshSnapshot();
+    }
+}
+
+void MasterRuntime::refreshSnapshot() {
+    AnalysisResult busRes{};
+    std::size_t localChannels = 2;
+    {
+        std::lock_guard<std::mutex> dspLock(dspMutex_);
+        localChannels = numChannels_;
+        if (audioState_.load(std::memory_order_acquire) == AudioLifecycleState::Prepared) {
+            analyzer_.computeResult(busRes);
+        }
+    }
+
+    const uint64_t nowNs = SessionRegistry::steadyNowNs();
+    SessionSnapshot sess = registry_.snapshot(nowNs);
+
+    std::lock_guard<std::mutex> lock(snapshotMutex_);
+    cachedSnapshot_.bindStatus = bindStatus_.load(std::memory_order_acquire);
+    cachedSnapshot_.serverStarted = serverStarted_.load(std::memory_order_acquire);
+    cachedSnapshot_.resolvedSocketPath = server_.resolvedSocketPath();
+    cachedSnapshot_.diagnosticLog = server_.diagnosticLog();
+    cachedSnapshot_.serverPid = serverPid_;
+    cachedSnapshot_.sessionGroupId = sessionGroupId_.load(std::memory_order_acquire);
+    cachedSnapshot_.activeConnections = server_.activeConnectionCount();
+    cachedSnapshot_.totalPacketsReceived = totalPacketsReceived_.load(std::memory_order_relaxed);
+    cachedSnapshot_.totalFeatureFramesReceived =
+        totalFeatureFramesReceived_.load(std::memory_order_relaxed);
+    cachedSnapshot_.masterBusRmsDb = busRes.rmsDb;
+    cachedSnapshot_.masterBusPeakDb = busRes.peakDb;
+    if (localChannels == 1) {
+        cachedSnapshot_.masterBusRmsDb[1] = busRes.rmsDb[0];
+        cachedSnapshot_.masterBusPeakDb[1] = busRes.peakDb[0];
+    }
+    cachedSnapshot_.masterBusSilent = busRes.isSilent;
+    cachedSnapshot_.session = std::move(sess);
+}
+
+} // namespace md

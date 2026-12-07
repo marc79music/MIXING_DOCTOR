@@ -1,0 +1,558 @@
+# MIXING DOCTOR — FINAL ENGINEERING SPECIFICATION (PHASE 0.4 + PHASE 1)
+
+**DOCUMENT STATUS:** FINAL PRE-IMPLEMENTATION SPECIFICATION REVISION (AUDIT ROUND 3 RESOLVED)  
+**IMPLEMENTATION STATUS:** STRICTLY SPECIFICATION-ONLY — NO IMPLEMENTATION WORK PERFORMED  
+**PHASE 0.4 AUTHORIZATION:** PHASE 0.4 IMPLEMENTATION NOT AUTHORIZED.  
+**PHASE 1 AUTHORIZATION:** PHASE 1 IMPLEMENTATION NOT AUTHORIZED.  
+
+---
+
+## 0. Validated Phase 0.3 Baseline & Preserved Decisions
+
+The following Phase 0.3 milestones have been built and verified on target Apple Silicon macOS (`arm64`) with CMake, JUCE `9.0.6`, and Logic Pro 11:
+- Native macOS ARM64 compilation of `MixingDoctorTrack` (`aufx/Mdtr/MxDr`) and `MixingDoctorMaster` (`aufx/Mdms/MxDr`) with `SUPPRESS_AU_PLIST_RESOURCE_USAGE TRUE`.
+- Executed CTest suite: `9/9` targets passing (`test_protocol_layout`, `test_uuid`, `test_spsc_ring_buffer`, `test_basic_analyzer`, `test_session_registry`, `test_uds_transport`, `test_audio_integrity`, `test_plugin_runtime`, `test_ipc_multiprocess`), plus `test_install_step0_3.sh` (`10/10` rollback tests).
+- Strict ad-hoc code signing (`codesign --verify --deep --strict`), transactional installation (`scripts/install_step0_3.sh`), and `auval` validation (`auval -v aufx Mdtr MxDr`, `auval -v aufx Mdms MxDr`).
+- Verified Logic Pro 11 hosting: `AF_UNIX` `TRACK`-to-`MASTER` telemetry via `/tmp/md_<uid>/g<1..4>.sock` + `.lock` (`flock()`), multi-track aggregation, Session Group (`1–4`) filtering, and progressive decay of `MASTER` indicators after playback stops.
+
+**Preserved Engineering Constraints (Unchanged):**
+1. AUv2 plugin format, JUCE `9.0.6`, Apple Silicon `arm64`, Logic Pro 11 target, existing AU identifiers, and `AF_UNIX` transport.
+2. Session Groups strictly `1–4` (`AudioParameterInt("sessionGroup", 1, 4, 1)`).
+3. Zero-latency, bit-transparent audio pass-through (`processBlock` never mutates audio, allocates, locks, logs, or performs IPC/DSP/file I/O).
+4. True Peak never substituted by sample peak at any sample rate (`44.1–192 kHz`).
+5. Local `TRACK` reset only (no global `MASTER` reset broadcast).
+6. Minimum `2.0 s` SPSC ring buffer allocation rule (`minFrames = max(ceil(2.0 * fs), 8 * maxBlockSize, 16384)`, rounded up to next power of 2: `131,072` frames = `2.731 s` @ `48 kHz`).
+
+---
+
+## A. Executive Engineering Verdict
+
+Every blocker identified in Audit Round 3 has been resolved with concrete definitions, exact byte layouts, verified calculations, and explicit separation of tested vs. planned work:
+- **`CommitAckPayloadV2` Redesigned (`72 bytes`, zero overlap):** Preserves `uint64_t transactionId` at `+56`, places `uint16_t finalAdmissionState` at `+64`, and explicitly fills `+66..+71` with `uint8_t reserved[6]` (`alignas(8)`).
+- **Persistence Contradiction Resolved (Approach B Selected):** Explicitly acknowledges that AUv2 cannot force Logic Pro to flush host project state to disk on demand (`updateHostDisplay()` only marks host state dirty). Weakens host-disk persistence claim honestly, defines exact behavior across all four persistence stages and crash scenarios, and prevents cross-project sidecar corruption on `Save As`.
+- **Complete Threading & Lifecycle State Machine:** Serializes `setStateInformation()`, the `250 ms` deferred timer, worker startup/teardown, and destruction via non-audio `lifecycleMutex_` + atomic teardown guards without ever holding the lock across `worker_.join()`, while proving real-time safety in `processBlock()`.
+- **Real Project-Isolation Transaction Protocol (`Isolate as New Project`):** Defines concrete states (`Idle`, `Prepare`, `Prepared`, `BindingEndpoint`, `TrackReassociation`, `Commit`, `Committed`, `Rollback`, `Quarantined`), wire payloads, retry/idempotence rules, partial reassociation rollback, and explicit Quarantine failure semantics across Groups `1–4`.
+- **Complete 15-Struct Binary Protocol:** Exact C++ declarations, byte offsets, `sizeof`, `alignof == 8`, and `offsetof` `static_assert` requirements for every V1 and V2 structure with zero implicit compiler padding.
+- **Complete DSP Filter Definitions & Mathematical Reference Signals:** Exact normalized Kaiser-48 formula (`fcNorm = 0.47`), all 48 Kaiser coefficients (`double` precision + `CRC32 = 0x846C82EF`), all 48 canonical ITU-R BS.1770-4 Annex 2 Table 3 coefficients (`CRC32 = 0xD1AA16E2`), and all reference signal calculations verified independently.
+
+**Final Authorization Verdict:** **PHASE 0.4 IMPLEMENTATION NOT AUTHORIZED.** / **PHASE 1 IMPLEMENTATION NOT AUTHORIZED.**
+
+---
+
+## B. True Peak Mathematics, Exact Filter Coefficients & Reference Signals (Phase 1 Scope)
+
+### B.1 Definitions & Exact Error Separation
+1. **Sample Peak (`dBFS`):** `20 * log10(max_n |x[n]|)` on the input discrete sample grid.
+2. **Continuous-Time Analytical Peak:** Exact supremum `max_t |x_c(t)|` of the underlying band-limited continuous waveform (`dBFS` / linear).
+3. **Finite Oversampling-Grid Peak:** Maximum magnitude observed at exact `2x` (`t_k = k * T / 2`) or `4x` (`t_k = k * T / 4`) discrete sample instants.
+4. **True Peak (`dBTP`):** Reconstructed peak magnitude converted to `20 * log10(peak_lin)` relative to `1.0`.
+5. **FIR Approximation Error:** Deviation between finite-tap interpolated grid output and the ideal infinite-tap band-limited value at the same oversampled grid instant.
+6. **Geometric Grid Attenuation:** For a sinusoid `sin(2*pi*f*t + phi)` whose peak misses every point of an oversampled grid `f_os` by phase offset `delta_t <= T_os / 2`, peak attenuation is `20 * log10(cos(pi * f / f_os))`. *(Valid strictly for stationary sinusoids; NOT generalized to arbitrary multi-tone or transient waveforms. Zero geometric attenuation occurs when the continuous peak coincides with an oversampled grid instant `t = k * T_os`.)*
+
+### B.2 Reproducible Reference Signals (Recalculated Directly From Mathematical Definitions)
+
+Let `x_4x` be evaluated with canonical BS.1770-4 Annex 2 Table 3 (both pure 4-phase `[p0..p3]` and `max(|x|, |p0..p3|)` noted transparently) and `x_2x` be evaluated with Kaiser-48 (`fcNorm = 0.47`, `beta = 6.5`):
+
+| Ref # | Mathematical Definition & Sample Formula (`n >= 0`) | Analytical Continuous Peak | Expected Sample Peak (`dBFS`) | Expected `2x` Kaiser-48 Grid Peak (`dBTP`) | Expected `4x` BS.1770-4 Table 3 Grid Peak (`dBTP`) | Ideal Grid Limit & Tolerance Justification |
+|---|---|---:|---:|---:|---:|---|
+| **1** | **In-Grid Quarter-Rate Sine:** `x[n] = sin(2 * pi * 0.25 * n)` (`[0, 1, 0, -1, ...]`) | `1.00000000` (`0.0000 dBFS`) | `1.00000000` (`0.0000 dBFS`) | `1.00000000` (`0.0000 dBTP`) | `1.00000000` (`0.0000 dBTP` w/ direct `x[n]`; `0.97753906` / `-0.1973 dBTP` pure 4-phase) | Continuous peak hits `n = 1, 3`; `0.0000 dBTP` (`±0.001 dB` `2x`; `-0.20 ± 0.01 dB` pure 4-phase Table 3 due to Table 3 non-zero-phase grid ripple) |
+| **2** | **Mid-Sample Quarter-Rate Sine:** `x[n] = sin(2 * pi * 0.25 * n + pi / 4)` | **`1.00000000`** (`0.0000 dBFS`) | **`1/sqrt(2) = 0.70710678` (`-3.0103 dBFS`)** | **`0.99998974` (`-0.0001 dBTP`)** (peak at exact `t = n + 0.5` `2x` grid instant; ZERO `2x` grid error!) | **`1.00515850` (`+0.0447 dBTP`)** (`4x` Table 3 gain ripple `+0.22 dB` on p1/p2 at `0.25*fs`) | Analytical peak is `1.0` at `t = n + 0.5`. Lies *on* `2x` grid (`-0.0001 dB` FIR error, tol `±0.002 dB`). `4x` BS.1770-4 Table 3 tolerance `+0.045 ± 0.010 dB` (ideal sinc `4x`: `0.0000 dBTP`) |
+| **3** | **Scaled Mid-Sample Clipping Sine (`> 0 dBTP`):** `x[n] = sqrt(2) * sin(2 * pi * 0.25 * n + pi / 4)` (`[+1, +1, -1, -1, ...]`) | **`sqrt(2) = 1.41421356` (`+3.0103 dB`)** | **`1.00000000` (`0.0000 dBFS`)** | **`1.41419905` (`+3.0102 dBTP`)** | **`1.42150879` (`+3.0550 dBTP`)** | Proves inter-sample overload above `0 dBFS`: sample peak is exact `0.0000 dBFS`, `2x` reconstructs `+3.0102 dBTP ± 0.005 dB`; BS.1770 `4x` reads `+3.055 ± 0.010 dBTP` |
+| **4** | **Off-`2x`-Grid, On-`4x`-Grid Sine:** `x[n] = sin(2 * pi * 0.25 * n + 3 * pi / 8)` | `1.00000000` (`0.0000 dBFS`) | `cos(pi/8) = 0.92387953` (`-0.6877 dBFS`) | **`0.92387953` (`-0.6877 dBTP`)** (continuous peak at `t = n + 0.25` falls midway between `2x` samples: exact `-0.6877 dB` geometric ceiling) | **`1.00683209` (`+0.0591 dBTP`)** (peak aligns near `4x` grid sample) | Explicitly isolates `2x` finite-grid ceiling (`-0.6877 dBTP ± 0.005 dB`) from FIR approximation error (`< 0.001 dB`), whereas `4x` resolves `t = n + 0.25` to `>= 0.0 dBTP` |
+
+### B.3 Multi-Rate Filter Configuration (`44.1 – 192 kHz`)
+
+| Sample Rate | Oversampling | Effective Rate | Filter Specification |
+|---:|---:|---:|---|
+| `44,100 Hz` | **`4x`** | **`176,400 Hz`** | Canonical ITU-R BS.1770-4 Annex 2 Table 3 48-tap 4-phase FIR |
+| `48,000 Hz` | **`4x`** | **`192,000 Hz`** | Canonical ITU-R BS.1770-4 Annex 2 Table 3 48-tap 4-phase FIR |
+| `88,200 Hz` | **`2x`** | **`176,400 Hz`** | 48-tap 2-phase Kaiser-windowed sinc midpoint FIR (`fcNorm = 0.47, beta = 6.5`) |
+| `96,000 Hz` | **`2x`** | **`192,000 Hz`** | 48-tap 2-phase Kaiser-windowed sinc midpoint FIR (`fcNorm = 0.47, beta = 6.5`) |
+| `176,400 Hz` | **`2x`** | **`352,800 Hz`** | 48-tap 2-phase Kaiser-windowed sinc midpoint FIR (`fcNorm = 0.47, beta = 6.5`) |
+| `192,000 Hz` | **`2x`** | **`384,000 Hz`** | 48-tap 2-phase Kaiser-windowed sinc midpoint FIR (`fcNorm = 0.47, beta = 6.5`) |
+
+#### 1. Canonical ITU-R BS.1770-4 Annex 2 Table 3 4-Phase FIR (`44.1 / 48 kHz`)
+12 taps per phase (`x[n-11 .. x[n]]`), exact rational `k / 4096` coefficients:
+- **Phase 0:** `0.001708984375, 0.010986328125, -0.0196533203125, 0.033203125, -0.0594482421875, 0.1373291015625, 0.97216796875, -0.102294921875, 0.047607421875, -0.026611328125, 0.014892578125, -0.00830078125`
+- **Phase 1:** `-0.0291748046875, 0.029296875, -0.0517578125, 0.089111328125, -0.16650390625, 0.465087890625, 0.77978515625, -0.2003173828125, 0.1015625, -0.0582275390625, 0.0330810546875, -0.0189208984375`
+- **Phase 2:** Reversal of Phase 1 (`p2[k] = p1[11 - k]`).
+- **Phase 3:** Reversal of Phase 0 (`p3[k] = p0[11 - k]`).
+- **Prototype Interleaved CRC-32 (`%.15g`, comma-joined `h[4*k + p]`):** `0xD1AA16E2`.
+- **Direct-sample guard:** Because Table 3 phases evaluate shifted sub-sample instants with peak filter gain `[-0.20, +0.22] dB` ripple, Mixing Doctor computes `peak = max(|x[n-5]|, |y_p0|, |y_p1|, |y_p2|, |y_p3|)` (wait: verify integer sample alignment `n-5` matches center tap index `6`? Yes: `[0..11]` has `p0` center at `k=6`, `p3` center at `k=5`, so `[5, 6]` flanks the center!), preventing in-grid `0.25*fs` attenuation below Sample Peak.
+
+#### 2. Normalized `2x` Kaiser-48 Polyphase Midpoint FIR (`88.2 – 192 kHz`)
+- **Normalized frequency convention:** `fcNorm = fc / fs_in = 0.47` (cycles per input sample, Nyquist = `0.50`); `beta = 6.5`; `N = 48`; `half = (N - 1) / 2 = 23.5`.
+- **Unambiguous Normalized Sinc:** `sinc_norm(x) = sin(pi * x) / (pi * x)` (`1.0` if `x == 0`).
+- **Exact Midpoint Filter Formula (`n = 0..47`, evaluating at `t_n = n - 23.5`):**
+  `h_raw[n] = 2.0 * fcNorm * sinc_norm(2.0 * fcNorm * (n - 23.5)) * I0(beta * sqrt(1.0 - ((n - 23.5) / 23.5)^2)) / I0(beta)`
+  `h_mid[n] = h_raw[n] / sum_{k=0}^{47} h_raw[k]`
+- **2x Polyphase Structure & Timing Alignment:**
+  - **Integer Phase (Phase 0, `t = 0.0`):** `y_2x[2*i] = x[i - 24]` (exact delayed original sample, unity `0.0000 dB`, 0 MACs).
+  - **Half-Sample Phase (Phase 1, `t = +0.5` relative to `x[i - 24]`):** `y_2x[2*i + 1] = sum_{n=0}^{47} h_mid[n] * x[i - 47 + n]` (`double` accumulator to avoid 24-pair rounding drift).
+- **Exact Reproducible 64-bit `double` Half-Table (`h_mid[47 - n] = h_mid[n]`, `sum == 1.0`, float64 `%.17e` CSV IEEE CRC-32 = `0x846C82EF`):**
+  - `h_mid[ 0]` = `+3.55520632635223380e-05` | `h_mid[12]` = `+7.27917628301321274e-03`
+  - `h_mid[ 1]` = `-1.26486009731345377e-04` | `h_mid[13]` = `-6.43499913293085236e-03`
+  - `h_mid[ 2]` = `+3.09049154929767408e-04` | `h_mid[14]` = `+4.39793467198212624e-03`
+  - `h_mid[ 3]` = `-6.18373892225372872e-04` | `h_mid[15]` = `-7.85856738430120902e-04`
+  - `h_mid[ 4]` = `+1.08615511059794627e-03` | `h_mid[16]` = `-4.86092280146617223e-03`
+  - `h_mid[ 5]` = `-1.73361704373116931e-03` | `h_mid[17]` = `+1.31437595470302992e-02`
+  - `h_mid[ 6]` = `+2.56342029544966632e-03` | `h_mid[18]` = `-2.49597951880407461e-02`
+  - `h_mid[ 7]` = `-3.55125411004007492e-03` | `h_mid[19]` = `+4.18840630802389050e-02`
+  - `h_mid[ 8]` = `+4.63799781841794847e-03` | `h_mid[20]` = `-6.72289130939210111e-02`
+  - `h_mid[ 9]` = `-5.72334076578135710e-03` | `h_mid[21]` = `+1.09663352363573136e-01`
+  - `h_mid[10]` = `+6.66158197816406079e-03` | `h_mid[22]` = `-2.01310622914167209e-01`
+  - `h_mid[11]` = `-7.25995307908883572e-03` | `h_mid[23]` = `+6.32932092402893831e-01`
+- **Precision & Quantization:** Generated and evaluated in `double` (`64-bit`); float32 truncation error on sum is `-4.33e-8`. Frequency response is measured via `|H_2x(f/fs_in)| = 0.5 * |1.0 + sum_{n=0}^{47} h_mid[n] * cos(2*pi*(f/fs_in)*(n - 23.5))|` over `1000` points in `[0, fs_in]`: passband ripple `0..0.40*fs_in <= 0.00059 dB`, droop `0.44*fs_in >= -0.150 dB`, stopband attenuation `>= 0.58*fs_in >= 71.78 dB` (`>= 83.39 dB` at `>= 0.60*fs_in`).
+
+---
+
+## C. Session Identity, Persistence Model (Approach B) & Pairing Recovery
+
+### C.1 Selection of Persistence Model (Approach B — Honest AUv2 Host State)
+Sidecar disk journals keyed by `projectSessionUid` create severe cross-project corruption risk when Logic Pro executes `Save As` (cloning `projectSessionUid_A`) or when the user closes without saving / undoes edits (`Cmd+Z`), and depend on filesystem write locations outside the AU host document. Therefore, Mixing Doctor explicitly chooses **Approach B**:
+
+1. **All persistent authorization state (`projectSessionUid`, `sessionGroup`, and `<AuthorizedTracks>`) lives strictly inside the `MASTER` plugin's AUv2 `getStateInformation()` XML chunk** persisted by Logic Pro inside `.logicx`, and track bindings (`persistentTrackUid`, `boundProjectUid`, `sessionGroup`) live strictly inside each `TRACK` plugin's AUv2 XML chunk.
+2. **No false durability claims:** Calling `updateHostDisplay(ChangeDetails{}.withNonParameterStateChanged(true))` marks the AU host state dirty; it **does NOT** guarantee immediate disk write. Four explicit stages are distinguished:
+   - **Stage 1 (`InMemoryCommitted`):** `SessionRegistry::authorizedTracks_` updated in `MASTER` memory; `TRACK` commits `boundProjectUid` / `persistentTrackUid` in memory. `CommitAckV2` is transmitted ONLY after Stage 1 completes and Stage 2 is queued.
+   - **Stage 2 (`HostDirtyMarked`):** Message-thread `updateHostDisplay()` flags Logic Pro's document dirty indicator.
+   - **Stage 3 (`HostDiskPersisted`):** User saves `.logicx` (`Cmd+S` / Auto-Save), causing Logic Pro to write the updated XML chunks to disk.
+   - **Stage 4 (`RestoredFromDisk`):** Future reopen invokes `setStateInformation()` with saved v2 XML.
+
+### C.2 Pairing Transaction State Machine & Deterministic Recovery Rules
+
+Each pairing attempt creates an in-memory `PairingTransaction` inside `MasterRuntime::pendingTransactions_` with:
+- `uint64_t transactionId` (CSPRNG non-zero 64-bit token per admission decision)
+- `uint64_t pairingNonce` (CSPRNG non-zero 64-bit token generated by `TRACK` per registration attempt)
+- `uint64_t connectionId`, `Uuid runtimeInstanceId`, `Uuid persistentTrackUid`, `uint64_t createdAtNs`, `uint16_t sessionGroupId`, `TxPhase state` (`Preparing | Prepared | Committed | Aborted | Expired`), and monotonic expiry `TTL = 5.0 s` (`5,000,000,000 ns`).
+- Bounded replay ring (`256` entries) of consumed/aborted `(connectionId, pairingNonce, transactionId)` tuples.
+
+**Arbitration & Recovery Matrix (Every Case Explicit):**
+1. **Staged vs. Committed Local Track Identity:** `TRACK` stages `(stagedPersistentUid, stagedBoundProjectUid)` upon receiving `PairingPrepare`. `TRACK` **NEVER** commits `persistentTrackUid` / `boundProjectUid` into its live state or calls `updateHostDisplay()` until it receives `CommitAckV2(CommittedActive)` matching both `pairingNonce` and `transactionId`.
+2. **Lost `PairingPrepare` (`Master -> Track`):** `TRACK` times out after `1.0 s`, generates a **new** `pairingNonce`, and sends `RegisterV2`. If `MASTER` has an unconsumed `Prepared` transaction for that `(connectionId, runtimeInstanceId)`, it updates/supersedes the nonce cleanly or awaits fresh user click.
+3. **Lost `CommitAckV2` (`Master -> Track`) / Active Transaction Retry (Same `runtimeInstanceId`):** `MASTER` committed `(persistentTrackUid, runtimeInstanceId)` into `tracks_` and `authorizedTracks_` in memory and sent `CommitAckV2`, which was lost or socket dropped before `TRACK` processed it.
+   - **If socket remained open:** `TRACK` retries `CommitConfirmationV2` (`1.0 s` retry). `MASTER` sees `persistentTrackUid IN authorizedTracks_` AND active `committedRuntimeId == msg.runtimeInstanceId` (or recently closed `< 5.0 s` same `runtimeInstanceId` in `recentCommits_`) -> **idempotently re-issues `CommitAckV2(CommittedActive)`** without duplicating `authorizedTracks_`.
+   - **If socket dropped & reconnected (`RegisterV2` retry with `boundProjectUid == 0`):** Because `TRACK` never committed `boundProjectUid`, its retry `RegisterV2` has `boundProjectUid == 0` and same `(runtimeInstanceId, persistentTrackUid)`. `MASTER` finds an exact `(runtimeInstanceId, persistentTrackUid)` match in `recentCommits_` (`<= 30 s`, same `connection` replacement) -> **cleanly re-issues `MasterControlAckV2(Admitted)` + promotes to `tracks_`** without treating itself as a collision and without creating duplicate slots!
+4. **`TRACK` Restart (New `runtimeInstanceId`, Same Saved `persistentTrackUid`):**
+   - Restarted `TRACK` already saved `(persistentTrackUid, boundProjectUid == projectSessionUid)` on disk. On reconnect, `MASTER` verifies `boundProjectUid == projectSessionUid` AND `persistentTrackUid IN authorizedTracks_`:
+     - If old `runtimeInstanceId` is **not live** in `tracks_` (stale / disconnected): **`MASTER` automatically associates the new `runtimeInstanceId` to the existing authorized slot** (NOT treated as collision; zero duplicate `authorizedTracks_` entry!).
+     - **Simultaneous Live Old + New Connections (`persistentTrackUid` already held by a different live heartbeating `runtimeInstanceId` in `tracks_`):** **FAIL-CLOSED.** Placed in `quarantinedDuplicates_` (`QuarantinedLiveCollision`) — never steals or evicts the live track! Requires explicit user click (`[Admit as Duplicate Track (New UID)]` or `[Replace Disconnected Instance]` if user deliberately closed old track).
+5. **`MASTER` Restart (Unsaved vs Saved `.logicx`):**
+   - `MASTER` loses ephemeral `pendingTransactions_`. Saved `authorizedTracks_` restores from Logic XML in `AdmissionMode::Sealed`.
+   - Tracks whose `(boundProjectUid, persistentTrackUid)` match saved `authorizedTracks_` auto-reconnect cleanly (`BoundActive`).
+   - **Unsaved admission crash recovery (Weakened AUv2 Guarantee):** If Logic Pro crashed *before* user saved `.logicx` after a brand-new pairing, `MASTER` restores without that UID in `authorizedTracks_`. Returning `TRACK` either loads as `Unbound` (`boundProjectUid == 0`) or `UnlistedForProject` (`boundProjectUid == ID_A` missing from `authorizedTracks_`), enters fail-closed pending approval (0 `FeatureFrameV2`), and waits for one user confirmation click.
+6. **Transaction Timeout (`> 5.0 s`) / Aborted Transaction Replay:** Expired pending transactions move to `Aborted`, evicting `(pairingNonce, transactionId)` into `consumedReplayRing_`. Replaying any `CommitConfirmationV2` with an expired/aborted `transactionId` is rejected (`CommitAckV2(Aborted)`); `TRACK` discards staged state and drops back to `Unbound` / `ProjectMismatch`.
+
+---
+
+## D. CRC32 Authorized Registry Serialization & Exact Reproducible Test Vectors
+
+### D.1 Strict Canonical Format & Rules
+- **Purpose:** Accidental-corruption and truncation detection only (CRC-32 is **NOT** cryptographic tamper protection).
+- **Algorithm:** Standard IEEE 802.3 reflected CRC-32 (`0xEDB88320`, init `0xFFFFFFFF`, final XOR `0xFFFFFFFF`, little-endian byte stream processing).
+- **Encoding & Delimiters:**
+  - UTF-8 bytes without BOM and **without terminating NUL (`\0`) byte**.
+  - Lengths (`<byteLen>`) strictly count **UTF-8 bytes**, never Unicode code points.
+  - Exact single ASCII LF (`0x0A`, `\n`) after global header and between entries; **NO trailing `\n` after the last line** (note: when entry count is `0`, there are no entry lines after header `\n`, so empty registry ends immediately after header's `\n`!).
+  - **Unicode Normalization & Determinism:** Apply Unicode **NFC**, then apply deterministic sanitization:
+    - Replace any ASCII control char (`< 0x20` or `0x7F`) or `'|'` (`0x7C`) with ASCII `'?'` (`0x3F`). Invalid UTF-8 sequences are replaced per-byte/codepoint with `'?'`. Valid UTF-8 multi-byte codepoints (e.g. `'â'` = `C3 A2`) are **preserved** in NFC UTF-8 (NOT ASCII-stripped)!
+    - Max sanitized track name: `64` UTF-8 bytes (truncated strictly at UTF-8 codepoint boundary).
+    - Timestamps (`firstAdmittedUtcSec`, `lastSeenUtcSec`): signed `int64_t` UTC seconds >= `0`, formatted as base-10 ASCII decimal without leading zeros (or `"0"`).
+    - UUIDs: exact `32`-char lowercase hex `[0-9a-f]{32}`.
+    - Sorting: entries sorted strictly ascending by lowercase 32-char `persistentTrackUid` hex; duplicate UIDs in XML fail validation immediately (`RegistryIntegrity::Corrupted`).
+- **Format:**
+  - Header: `MIXING_DOCTOR_REGISTRY_V2|32:<projectSessionUidHex>|<countDecimalByteLen>:<countDecimal>\n`
+  - Entry (`0..N-1`): `32:<uidHex>|<originLen>:<origin>|<nameByteLen>:<sanitizedName>|<firstAdmittedUtcSec>|<lastSeenUtcSec>`
+
+### D.2 Three Reproducible Test Vectors (Verified Byte-for-Byte via `zlib.crc32`)
+
+**Test Vector 1 — Standard ASCII Entry (`142` UTF-8 bytes, IEEE CRC-32 = `0xC9E1E4EB`)**
+- String:
+  `MIXING_DOCTOR_REGISTRY_V2|32:1234567890abcdef1234567890abcdef|1:1\n32:abcdef1234567890abcdef1234567890|2:v2|10:Lead Vocal|1700000000|1700003600`
+- Exact 142 Hex Bytes:
+  `4D 49 58 49 4E 47 5F 44 4F 43 54 4F 52 5F 52 45 47 49 53 54 52 59 5F 56 32 7C 33 32 3A 31 32 33 34 35 36 37 38 39 30 61 62 63 64 65 66 31 32 33 34 35 36 37 38 39 30 61 62 63 64 65 66 7C 31 3A 31 0A 33 32 3A 61 62 63 64 65 66 31 32 33 34 35 36 37 38 39 30 61 62 63 64 65 66 31 32 33 34 35 36 37 38 39 30 7C 32 3A 76 32 7C 31 30 3A 4C 65 61 64 20 56 6F 63 61 6C 7C 31 37 30 30 30 30 30 30 30 30 7C 31 37 30 30 30 30 33 36 30 30`
+
+**Test Vector 2 — Non-ASCII UTF-8 + Delimiter Sanitization (`"Guitâr | Stems"` -> `"Guitâr ? Stems"`, `15` UTF-8 bytes, `147` bytes total, IEEE CRC-32 = `0xEE459AAF`)**
+- String:
+  `MIXING_DOCTOR_REGISTRY_V2|32:1234567890abcdef1234567890abcdef|1:1\n32:11112222333344445555666677778888|2:v2|15:Guitâr ? Stems|1700001000|1700004000`
+- Exact 147 Hex Bytes (`C3 A2` = UTF-8 `'â'`):
+  `4D 49 58 49 4E 47 5F 44 4F 43 54 4F 52 5F 52 45 47 49 53 54 52 59 5F 56 32 7C 33 32 3A 31 32 33 34 35 36 37 38 39 30 61 62 63 64 65 66 31 32 33 34 35 36 37 38 39 30 61 62 63 64 65 66 7C 31 3A 31 0A 33 32 3A 31 31 31 31 32 32 32 32 33 33 33 33 34 34 34 34 35 35 35 35 36 36 36 36 37 37 37 37 38 38 38 38 7C 32 3A 76 32 7C 31 35 3A 47 75 69 74 C3 A2 72 20 3F 20 53 74 65 6D 73 7C 31 37 30 30 30 30 31 30 30 30 7C 31 37 30 30 30 30 34 30 30 30`
+
+**Test Vector 3 — Empty Registry (`66` UTF-8 bytes, IEEE CRC-32 = `0xFF5D894C`)**
+- String:
+  `MIXING_DOCTOR_REGISTRY_V2|32:1234567890abcdef1234567890abcdef|1:0\n`
+- Exact 66 Hex Bytes:
+  `4D 49 58 49 4E 47 5F 44 4F 43 54 4F 52 5F 52 45 47 49 53 54 52 59 5F 56 32 7C 33 32 3A 31 32 33 34 35 36 37 38 39 30 61 62 63 64 65 66 31 32 33 34 35 36 37 38 39 30 61 62 63 64 65 66 7C 31 3A 30 0A`
+
+---
+
+## E. Complete Binary Protocol Specification (All 15 Structures)
+
+### E.1 Wire Framing, Endianness & Validation Rules
+- **Host / Wire Endianness:** Native little-endian (`__LITTLE_ENDIAN__` enforced at compile time via C++20 `std::endian::native == std::endian::little`; Apple Silicon `arm64` + x86_64 macOS).
+- **Floating-Point Format:** IEEE-754 binary32 (`float`, 4 B) and binary64 (`double`, 8 B); packets with non-finite floats (`std::isnan` / `std::isinf` on loudness/level inputs other than intentional `-120.0f` floor) rejected or clamped prior to aggregation.
+- **Framing:** `PacketHeader::magic == 0x4D444F43`, `protocolVersion == 1` (preserved for Phase 0.3 wire framing compatibility in `UdsTransport::tryExtractPacket()`), `payloadBytes <= 4096`.
+- **`MessageType` Registry:** `Register=1`, `MetadataUpdate=2`, `FeatureFrame=3`, `Heartbeat=4`, `MasterControlAck=5`, `Disconnect=6`, `RegisterV2=7`, `FeatureFrameV2=8`, `MasterControlAckV2=9`, `PairingDecision=10`, `ProbeMaster=11`, `HeartbeatV2=12`, `MetadataUpdateV2=13`, `PairingPrepare=14`, `CommitConfirmationV2=15`, `CommitAckV2=16`.
+- **Payload Validation:** Every packet MUST satisfy `packet.payload.size() == expectedStructSize` and every `reserved*` byte/field on V2 structs MUST equal `0` (packets with non-zero reserved bytes rejected as malformed `ProtocolError`).
+
+### E.2 Exact C++ Declarations, Offsets & Compile-Time Assertions (All 15 Structures)
+
+```cpp
+// All 15 structs live in namespace md::protocol, alignas(8), zero implicit padding.
+// Every struct enforces:
+//   static_assert(std::is_trivially_copyable_v<T>);
+//   static_assert(alignof(T) == 8);
+//   static_assert(sizeof(T) == EXPECTED_SIZE);
+//   static_assert(offsetof(T, field) == EXPECTED_OFFSET); // for every field
+
+// 1. PacketHeader (16 bytes)
+struct alignas(8) PacketHeader {
+    uint32_t magic;           // offset 0, size 4
+    uint16_t protocolVersion; // offset 4, size 2
+    uint16_t messageType;     // offset 6, size 2
+    uint32_t payloadBytes;    // offset 8, size 4
+    uint32_t sequenceNumber;  // offset 12, size 4
+};
+// static_assert: sizeof==16, alignof==8; offsetof: magic=0, protocolVersion=4, messageType=6, payloadBytes=8, sequenceNumber=12
+
+// 2. TrackRegistrationPayloadV1 (120 bytes)
+struct alignas(8) TrackRegistrationPayloadV1 {
+    uint8_t runtimeInstanceId[16];  // offset 0, size 16
+    uint8_t persistentTrackUid[16]; // offset 16, size 16
+    char trackName[64];             // offset 32, size 64
+    uint32_t colourArgb;            // offset 96, size 4
+    uint32_t sampleRate;            // offset 100, size 4
+    uint32_t hostPid;               // offset 104, size 4
+    uint16_t numChannels;           // offset 108, size 2
+    uint16_t sessionGroupId;        // offset 110, size 2
+    uint16_t manualRole;            // offset 112, size 2
+    uint16_t flags;                 // offset 114, size 2
+    uint8_t reserved[4];            // offset 116, size 4
+};
+// static_assert: sizeof==120, alignof==8; offsetof: 0, 16, 32, 96, 100, 104, 108, 110, 112, 114, 116
+
+// 3. TrackMetadataUpdatePayloadV1 (104 bytes)
+struct alignas(8) TrackMetadataUpdatePayloadV1 {
+    uint8_t runtimeInstanceId[16];  // offset 0, size 16
+    uint8_t persistentTrackUid[16]; // offset 16, size 16
+    char trackName[64];             // offset 32, size 64
+    uint32_t colourArgb;            // offset 96, size 4
+    uint16_t manualRole;            // offset 100, size 2
+    uint16_t flags;                 // offset 102, size 2
+};
+// static_assert: sizeof==104, alignof==8; offsetof: 0, 16, 32, 96, 100, 102
+
+// 4. TrackFeaturePayloadV1 (112 bytes)
+struct alignas(8) TrackFeaturePayloadV1 {
+    uint8_t runtimeInstanceId[16];  // offset 0, size 16
+    uint8_t persistentTrackUid[16]; // offset 16, size 16
+    uint64_t steadyTimestampNs;     // offset 32, size 8
+    double dawTimeSec;              // offset 40, size 8
+    uint64_t droppedAudioSamples;   // offset 48, size 8
+    float rmsDb[2];                 // offset 56, size 8
+    float peakDb[2];                // offset 64, size 8
+    float bandEnergyDb[8];          // offset 72, size 32
+    uint32_t sampleRate;            // offset 104, size 4
+    uint16_t numChannels;           // offset 108, size 2
+    uint16_t flags;                 // offset 110, size 2
+};
+// static_assert: sizeof==112, alignof==8; offsetof: 0, 16, 32, 40, 48, 56, 64, 72, 104, 108, 110
+
+// 5. MasterControlAckPayloadV1 (48 bytes)
+struct alignas(8) MasterControlAckPayloadV1 {
+    uint8_t targetRuntimeInstanceId[16]; // offset 0, size 16
+    uint8_t assignedPersistentUid[16];   // offset 16, size 16
+    uint64_t serverTimestampNs;          // offset 32, size 8
+    uint32_t serverPid;                  // offset 40, size 4
+    uint16_t connectedTrackCount;        // offset 44, size 2
+    uint16_t directiveFlags;             // offset 46, size 2
+};
+// static_assert: sizeof==48, alignof==8; offsetof: 0, 16, 32, 40, 44, 46
+
+// 6. HeartbeatPayloadV1 (32 bytes)
+struct alignas(8) HeartbeatPayloadV1 {
+    uint8_t runtimeInstanceId[16]; // offset 0, size 16
+    uint64_t steadyTimestampNs;    // offset 16, size 8
+    uint32_t flags;                // offset 24, size 4
+    uint32_t reserved;             // offset 28, size 4
+};
+// static_assert: sizeof==32, alignof==8; offsetof: 0, 16, 24, 28
+
+// 7. TrackRegistrationPayloadV2 (152 bytes) — MessageType::RegisterV2 (7) & ProbeMaster (11)
+struct alignas(8) TrackRegistrationPayloadV2 {
+    uint8_t runtimeInstanceId[16];  // offset 0, size 16
+    uint8_t persistentTrackUid[16]; // offset 16, size 16
+    uint8_t boundProjectUid[16];    // offset 32, size 16
+    uint64_t pairingNonce;          // offset 48, size 8
+    char trackName[64];             // offset 56, size 64
+    uint32_t colourArgb;            // offset 120, size 4
+    uint32_t sampleRate;            // offset 124, size 4
+    uint32_t hostPid;               // offset 128, size 4
+    uint16_t numChannels;           // offset 132, size 2
+    uint16_t sessionGroupId;        // offset 134, size 2
+    uint16_t manualRole;            // offset 136, size 2
+    uint16_t flags;                 // offset 138, size 2
+    uint32_t protocolCapabilities;  // offset 140, size 4
+    uint8_t reserved[8];            // offset 144, size 8
+};
+// static_assert: sizeof==152, alignof==8; offsetof: 0, 16, 32, 48, 56, 120, 124, 128, 132, 134, 136, 138, 140, 144
+
+// 8. MasterControlAckPayloadV2 (80 bytes) — MessageType::MasterControlAckV2 (9)
+struct alignas(8) MasterControlAckPayloadV2 {
+    uint8_t targetRuntimeInstanceId[16]; // offset 0, size 16
+    uint8_t assignedPersistentUid[16];   // offset 16, size 16
+    uint8_t projectSessionUid[16];       // offset 32, size 16
+    uint64_t echoedPairingNonce;         // offset 48, size 8
+    uint64_t serverTimestampNs;          // offset 56, size 8
+    uint32_t serverPid;                  // offset 64, size 4
+    uint16_t connectedTrackCount;        // offset 68, size 2
+    uint16_t sessionGroupId;             // offset 70, size 2
+    uint16_t directiveFlags;             // offset 72, size 2
+    uint16_t admissionResult;            // offset 74, size 2
+    uint16_t quarantineCount;            // offset 76, size 2
+    uint16_t reserved;                   // offset 78, size 2
+};
+// static_assert: sizeof==80, alignof==8; offsetof: 0, 16, 32, 48, 56, 64, 68, 70, 72, 74, 76, 78
+
+// 9. PairingDecisionPayload (80 bytes) — MessageType::PairingDecision (10)
+struct alignas(8) PairingDecisionPayload {
+    uint8_t targetRuntimeInstanceId[16]; // offset 0, size 16
+    uint8_t assignedPersistentUid[16];   // offset 16, size 16
+    uint8_t projectSessionUid[16];       // offset 32, size 16
+    uint64_t pairingNonce;               // offset 48, size 8
+    uint64_t serverTimestampNs;          // offset 56, size 8
+    uint32_t serverPid;                  // offset 64, size 4
+    uint16_t sessionGroupId;             // offset 68, size 2
+    uint16_t decision;                   // offset 70, size 2
+    uint32_t decisionFlags;              // offset 72, size 4
+    uint32_t reserved;                   // offset 76, size 4
+};
+// static_assert: sizeof==80, alignof==8; offsetof: 0, 16, 32, 48, 56, 64, 68, 70, 72, 76
+
+// 10. PairingPreparePayload (80 bytes) — MessageType::PairingPrepare (14)
+struct alignas(8) PairingPreparePayload {
+    uint8_t targetRuntimeInstanceId[16]; // offset 0, size 16
+    uint8_t proposedPersistentUid[16];   // offset 16, size 16
+    uint8_t projectSessionUid[16];       // offset 32, size 16
+    uint64_t pairingNonce;               // offset 48, size 8
+    uint64_t transactionId;              // offset 56, size 8
+    uint32_t serverPid;                  // offset 64, size 4
+    uint16_t sessionGroupId;             // offset 68, size 2
+    uint16_t prepareStatus;              // offset 70, size 2
+    uint8_t reserved[8];                 // offset 72, size 8
+};
+// static_assert: sizeof==80, alignof==8; offsetof: 0, 16, 32, 48, 56, 64, 68, 70, 72
+
+// 11. CommitConfirmationPayloadV2 (80 bytes) — MessageType::CommitConfirmationV2 (15)
+struct alignas(8) CommitConfirmationPayloadV2 {
+    uint8_t runtimeInstanceId[16];  // offset 0, size 16
+    uint8_t persistentTrackUid[16]; // offset 16, size 16
+    uint8_t boundProjectUid[16];    // offset 32, size 16
+    uint64_t pairingNonce;          // offset 48, size 8
+    uint64_t transactionId;         // offset 56, size 8
+    uint32_t hostPid;               // offset 64, size 4
+    uint16_t sessionGroupId;        // offset 68, size 2
+    uint16_t commitAction;          // offset 70, size 2
+    uint8_t reserved[8];            // offset 72, size 8
+};
+// static_assert: sizeof==80, alignof==8; offsetof: 0, 16, 32, 48, 56, 64, 68, 70, 72
+
+// 12. CommitAckPayloadV2 (72 bytes) — MessageType::CommitAckV2 (16)
+struct alignas(8) CommitAckPayloadV2 {
+    uint8_t targetRuntimeInstanceId[16]; // offset 0, size 16
+    uint8_t assignedPersistentUid[16];   // offset 16, size 16
+    uint8_t projectSessionUid[16];       // offset 32, size 16
+    uint64_t pairingNonce;               // offset 48, size 8
+    uint64_t transactionId;              // offset 56, size 8
+    uint16_t finalAdmissionState;        // offset 64, size 2
+    uint8_t reserved[6];                 // offset 66, size 6
+};
+// static_assert: sizeof==72, alignof==8; offsetof: 0, 16, 32, 48, 56, 64, 66
+
+// 13. TrackMetadataUpdatePayloadV2 (128 bytes) — MessageType::MetadataUpdateV2 (13)
+struct alignas(8) TrackMetadataUpdatePayloadV2 {
+    uint8_t runtimeInstanceId[16];  // offset 0, size 16
+    uint8_t persistentTrackUid[16]; // offset 16, size 16
+    uint8_t boundProjectUid[16];    // offset 32, size 16
+    char trackName[64];             // offset 48, size 64
+    uint32_t colourArgb;            // offset 112, size 4
+    uint16_t sessionGroupId;        // offset 116, size 2
+    uint16_t manualRole;            // offset 118, size 2
+    uint16_t flags;                 // offset 120, size 2
+    uint16_t reserved;              // offset 122, size 2
+    uint32_t metadataSeq;           // offset 124, size 4
+};
+// static_assert: sizeof==128, alignof==8; offsetof: 0, 16, 32, 48, 112, 116, 118, 120, 122, 124
+
+// 14. HeartbeatPayloadV2 (72 bytes) — MessageType::HeartbeatV2 (12)
+struct alignas(8) HeartbeatPayloadV2 {
+    uint8_t runtimeInstanceId[16];  // offset 0, size 16
+    uint8_t persistentTrackUid[16]; // offset 16, size 16
+    uint8_t boundProjectUid[16];    // offset 32, size 16
+    uint64_t pairingNonce;          // offset 48, size 8
+    uint64_t steadyTimestampNs;     // offset 56, size 8
+    uint16_t sessionGroupId;        // offset 64, size 2
+    uint16_t lifecycleState;        // offset 66, size 2
+    uint32_t flags;                 // offset 68, size 4
+};
+// static_assert: sizeof==72, alignof==8; offsetof: 0, 16, 32, 48, 56, 64, 66, 68
+
+// 15. TrackFeaturePayloadV2 (328 bytes) — MessageType::FeatureFrameV2 (8, Phase 1)
+struct alignas(8) TrackFeaturePayloadV2 {
+    uint8_t runtimeInstanceId[16];  // offset 0, size 16
+    uint8_t persistentTrackUid[16]; // offset 16, size 16
+    uint8_t boundProjectUid[16];    // offset 32, size 16
+    uint64_t steadyTimestampNs;     // offset 48, size 8
+    double dawTimeSec;              // offset 56, size 8
+    uint64_t droppedAudioSamples;   // offset 64, size 8
+    float rmsDb[2];                 // offset 72, size 8
+    float samplePeakDb[2];          // offset 80, size 8
+    float truePeakDb[2];            // offset 88, size 8
+    float momentaryLufs;            // offset 96, size 4
+    float shortTermLufs;            // offset 100, size 4
+    float integratedLufs;           // offset 104, size 4
+    float lraLu;                    // offset 108, size 4
+    float crestFactorDb;            // offset 112, size 4
+    float plrDb;                    // offset 116, size 4
+    float correlationWide;          // offset 120, size 4
+    float correlationBand4[4];      // offset 124, size 16
+    float coherenceBand4[4];        // offset 140, size 16
+    float phaseStabilityBand4[4];   // offset 156, size 16
+    float spectralCentroidHz;       // offset 172, size 4
+    float spectralRolloffHz;        // offset 176, size 4
+    float spectralFlatness;         // offset 180, size 4
+    float spectralSlopeDbPerOct;    // offset 184, size 4
+    float bandEnergy31Db[31];       // offset 188, size 124
+    uint32_t sampleRate;            // offset 312, size 4
+    uint16_t numChannels;           // offset 316, size 2
+    uint16_t flags;                 // offset 318, size 2
+    uint32_t dspCapabilities;       // offset 320, size 4
+    uint32_t metricsValidMask;      // offset 324, size 4
+};
+// static_assert: sizeof==328, alignof==8; offsetof verified for all 30 fields
+```
+
+---
+
+## F. Metadata Sequence-Number Handling (`uint32_t` Wraparound)
+
+Validation (`canAccept`), state mutation (`lastMetadataSeq`), and payload processing (`applyMetadata`) are strictly separated:
+1. Validate `(connectionId, runtimeInstanceId, persistentTrackUid, boundProjectUid == projectSessionUid_, sessionGroupId == sessionGroupId_, state == BoundActive)`.
+2. Sequence Decision (`uint32_t candidate = msg.metadataSeq`):
+   - **If `!entry.hasReceivedMetadata`:** `accepted = true` unconditionally (handles `candidate == 0` and `candidate == UINT32_MAX` equally); set `entry.hasReceivedMetadata = true; entry.lastMetadataSeq = candidate; applyMetadata(entry, msg); return;`.
+   - **Else compute unsigned `uint32_t delta = candidate - entry.lastMetadataSeq;`:**
+     - `delta == 0`: Duplicate -> reject silently (`rejectedDuplicateSeq_++`).
+     - `0 < delta && delta < 0x80000000u`: Newer (including wraparound `UINT32_MAX -> 0` where `delta == 1`, or `0xFFFFFFF0 -> 15` where `delta == 31`) -> set `entry.lastMetadataSeq = candidate; applyMetadata(entry, msg);`.
+     - `delta == 0x80000000u`: Exact half-range ambiguous -> reject (`rejectedAmbiguousSeq_++`).
+     - `delta > 0x80000000u`: Stale / out-of-order delayed frame -> reject (`rejectedStaleSeq_++`).
+- Reconnection / restart (`new runtimeInstanceId`) initializes `hasReceivedMetadata = false` cleanly on the new `TrackEntry`.
+
+---
+
+## G. Realistic Phase 0.3 vs Phase 0.4 Interoperability Policy
+
+| Capability / Pair | Classification | Exact Behavior |
+|---|---|---|
+| **Phase 0.3 `TRACK` -> Phase 0.4 `MASTER`** | **Verified V1 Protocol + Phase 0.4 Quarantine** | Phase 0.3 `TRACK` sends `Register (1)` and streams `FeatureFrame (3)` whenever connected. Phase 0.4 `MASTER` isolates V1 clients in `legacyV1Quarantined_`, replies with `MasterControlAckPayloadV1 (kSessionConflict)`, and drops all V1 `FeatureFrame (3)` / `MetadataUpdate (2)` until user clicks `[Admit Legacy V1 Track]`. If a live collision exists with any track in `tracks_`, **admission is REJECTED** (user must upgrade old `TRACK` to Phase 0.4; zero silent overwrite or live V2 eviction). |
+| **Phase 0.3 `TRACK` UID reassignment (`kReassignPersistentUid`)** | **PROHIBITED / REQUIRES V2 UPGRADE** | Although `Protocol.hpp:38` defines `DirectiveFlags::kReassignPersistentUid`, reusing it for live V1 collision bypasses two-phase nonce protection and depends on legacy Phase 0.3 binary state persistence. Rejected by policy; user prompted to upgrade legacy `TRACK`. |
+| **Phase 0.4 `TRACK` -> Phase 0.3 `MASTER`** | **Timeout Detection (Honest Uncertainty)** | Because Phase 0.3 `SessionRegistry` ignores unknown `MessageType` without disconnecting, `500 ms` silence after `RegisterV2` while socket stays connected distinguishes `IncompatibleLegacyMaster / UnsupportedVersion` from `ECONNREFUSED / ENOENT` (`MasterOffline`). UI reports `"Connected socket did not respond to V2 protocol (legacy v0.3 MASTER or unresponsive endpoint)"` and transmits **0** feature frames. |
+
+---
+
+## H. Deferred Startup, Threading Model & Safe Lifecycle State Machine
+
+### H.1 Exact JUCE / AUv2 Thread Classification
+- **Processor Constructor (`TrackPluginProcessor()`, `MasterPluginProcessor()`):** Any host initialization thread. Zero sockets, zero worker threads, initializes atomics and starts `250 ms` deferred timer (`startTimer(250)` — if constructed off Message Thread, posts async trigger via `MessageManager` or schedules timer on Message Thread safely).
+- **Audio Callbacks:**
+  - `processBlock()` / `processBlockBypassed()`: **Strict Real-Time Audio Thread.** Wait-free `SpscAudioRingBuffer::pushBlock()` + lock-free atomics only. **PROVES zero mutexes, zero allocations, zero syscalls, zero socket I/O, zero file I/O, zero `worker_.join()`.**
+  - `prepareToPlay()` / `releaseResources()`: Non-real-time AU lifecycle setup/teardown (allowed by JUCE to allocate ring buffers before audio stream starts). `releaseResources()` clears ring indices only and **NEVER starts, stops, or joins worker threads**.
+- **Non-Real-Time Control / Persistence Callbacks:**
+  - `timerCallback()`: Strictly JUCE Message Thread.
+  - `setStateInformation()`: Arbitrary host thread (Message Thread OR Logic background load thread).
+  - `~Processor()`: Non-real-time teardown thread.
+
+### H.2 Serialized Lifecycle State Machine & Deadlock-Free Destruction Proof
+
+State enum (`LifecyclePhase`): `Constructed -> TimerArmed -> StartingWorker -> Active -> StoppingWorker -> Destroyed`. Protected by `lifecycleMutex_` **plus** atomic `std::atomic<bool> shuttingDown_{false}` and `std::atomic<bool> stateRestored_{false}`.
+
+1. **Timer vs. `setStateInformation()` Serialization:**
+   - Both lock `lifecycleMutex_`.
+   - `setStateInformation()` sets `stateRestored_ = true` under `lifecycleMutex_`. If `shuttingDown_` is true -> returns immediately. If worker not started yet -> updates XML identity, transitions `LifecyclePhase -> StartingWorker`, releases `lifecycleMutex_`? Wait: worker `start()` is fast/bounded (`thread` launch), or transitions state under lock cleanly. If `setStateInformation()` arrives *after* `250 ms` deferred start (or is called repeatedly by host preset browser), it transitions cleanly `Active -> StoppingWorker`, extracts worker stop handle **unlocking `lifecycleMutex_` before `runtime_.stop()` (`join()`)**, then re-acquires lock -> applies new identity -> restarts `runtime_`.
+   - `timerCallback()` locks `lifecycleMutex_`: if `shuttingDown_ || stateRestored_ || phase != TimerArmed`, returns immediately (canceling deferred start). Otherwise fires `Unbound` startup cleanly.
+2. **Destruction Race Proof (Zero Use-After-Free, Zero Deadlock):**
+   - Destructor sets `shuttingDown_.store(true, release)`.
+   - Stops JUCE timer (`stopTimer()`, non-blocking flag clear).
+   - Locks `lifecycleMutex_` briefly ONLY to read & transition `phase = StoppingWorker`, then **UNLOCKS `lifecycleMutex_`** so any concurrent `timerCallback` or late `setStateInformation` sees `shuttingDown_ == true` and exits immediately without blocking on destruction.
+   - Calls `runtime_.stop()` on destructor thread -> sets `workerStop_ = true`, notifies `workerCv_`, executes **`worker_.join()` BEFORE member destructors run**.
+   - Audio thread can NEVER run concurrently after `~Processor()` (AUv2 host contract), and never joins or locks worker structures even while running. Thus no worker thread can ever access a destroyed object or deadlock `lifecycleMutex_`.
+
+---
+
+## I. Complete Project-Isolation Transaction Protocol (`Isolate as New Project`)
+
+All isolation runs on Groups **`1..4` only**, coordinated by `MasterRuntime::isolationTx_` (`std::atomic<bool> isolationInProgress_{false}` rejects concurrent clicks until finished/aborted):
+
+### I.1 Concrete Protocol States & Messages
+1. **`Prepare`:** User selects `[Isolate as New Project -> Group K]` (or stages new ID while in `GroupConflict`). `MASTER` snapshots `rollbackState = {oldUid_A, oldGroup, oldAuthorizedTracks_A}`, generates `isolationTxId` (`uint64_t`) + `newUid_B = Uuid::generateV4()`, initializes empty `stagedAuthorizedTracks_B = {}`.
+2. **`Prepared` (Endpoint Reservation & Uniqueness):** `MASTER` calls `resolveAndPrepareSocketPaths(K)` + non-blocking `flock()` probe on `/tmp/md_<uid>/g<K>.sock`:
+   - If `Group K` is occupied -> enters `Rollback` immediately: clears staged `newUid_B`, preserves `rollbackState`, zero tracks touched, returns `GroupConflict` error.
+   - If `Group K` is free -> reserves socket lock `g<K>.sock/.lock` and enters `BindingEndpoint`. (Endpoint start succeeds -> commits `projectSessionUid = newUid_B`, `authorizedTracks = {}` in `MASTER B` memory, notifies `updateHostDisplay`).
+3. **`TrackReassociation` (Per-Track Two-Phase Rebind):** Project B tracks connect on `Group K`, hit `RejectedProjectMismatch` (`boundProjectUid_A != newUid_B`), wait in `pendingIsolationRebind_`. User confirms batch/individual rebind:
+   - `MASTER` sends **`PairingPrepare` (`prepareStatus = kPrepareIsolationRebind`, `transactionId`, `pairingNonce`, `newUid_B`)** -> each `TRACK` replies **`CommitConfirmationV2` (`ConfirmIsolationRebind`)** -> `MASTER` inserts into `authorizedTracks_B` and sends **`CommitAckV2` (`CommittedActive`)** -> `TRACK` commits `boundProjectUid = newUid_B`.
+4. **`Commit -> Committed`:** Once user-selected tracks complete `CommitAckV2`, isolation transaction marks `Committed`. Unassociated tracks staying on old Group 1 remain safely in Project A's `quarantinedDuplicates_` (or `Master B`'s `pendingMismatch_` if switched to Group K without consent — never leaking telemetry).
+5. **Partial Reassociation Failure (`TRACK 1 & 2` succeeded, `TRACK 3` failed) -> `Rollback` vs. `Quarantine`:**
+   - If `TRACK 3` fails (`NonceExpired`, lost `CommitConfirmationV2`, socket error, or `TRACK 3` crash) during atomic `[Isolate All Batch]`:
+   - **`MASTER` triggers explicit `Rollback` (`decision = kRollbackIsolation` / `CommitAckV2(RolledBack)`):** Sends `PairingDecisionPayload(Reject / kRevokeAndUnbind)` to `TRACK 1` & `TRACK 2`, instructing them to revert `boundProjectUid -> oldUid_A` and `sessionGroup -> oldGroup`, removes their provisional slots from `authorizedTracks_B`, stops Group K endpoint if isolation was aborted wholesale, and restores `rollbackState` (`oldUid_A, oldAuthorizedTracks_A`).
+   - **Unreachable / Disconnected `TRACK` Fallback -> Explicit `Quarantined` Failure State:** If `TRACK 1` or `TRACK 2` disconnected/crashed after committing `newUid_B` so `MASTER` rollback command cannot reach it, that track stays isolated on `newUid_B` with empty/unpaired status (`TrackLifecycleState::Quarantined` / `ProjectMismatch`) — **explicitly reported as a Safe Failure (`Quarantined`), NEVER reported as a clean Rollback**, and transmits `0` feature frames into either Project A or Project B.
+   - If **`MASTER` crashes mid-isolation**, Logic restores pre-isolation XML if unsaved; tracks holding ephemeral `newUid_B` fail-closed into `ProjectMismatch` / `Quarantined`.
+
+---
+
+## J. Comprehensive Multi-Tier Verification Matrix
+
+### J.1 Already Executed Tests (Phase 0.3 Only — Apple Silicon Mac & Logic Pro 11)
+- `test_protocol_layout`, `test_uuid`, `test_spsc_ring_buffer`, `test_basic_analyzer`, `test_session_registry`, `test_uds_transport`, `test_audio_integrity`, `test_plugin_runtime`, `test_ipc_multiprocess` (`9/9` CTest PASS), `test_install_step0_3.sh` (`10/10` PASS), `codesign --verify --deep --strict`, `auval` (`Mdtr`, `Mdms`), Logic Pro 11 multi-track telemetry & Group `1–4` filtering.
+
+### J.2 Planned Unexecuted Tests (Phase 0.4 & Phase 1 — Status: PLANNED / NOT EXECUTED)
+
+| ID | Category | Test Case & Module | Exact Input | Exact Expected Output | Pass / Fail Criterion |
+|---|---|---|---|---|---|
+| **U01** | Unit | `test_phase04_protocol_v2` (`Protocol.hpp`) | Compile-time checks across all 15 structs | Exact `sizeof`, `alignof==8`, every `offsetof` | Pass: 0 compile errors; Fail: any size/offset/padding mismatch |
+| **U02** | Unit | `test_phase04_crc32_vectors` (`SessionRegistry`) | Exact byte buffers V1 (142 B), V2 (147 B), V3 (66 B) | `0xC9E1E4EB`, `0xEE459AAF`, `0xFF5D894C` | Pass: exact 32-bit CRC match; Fail: mismatch or NUL-byte included |
+| **U03** | Unit | `test_phase04_metadata_seq` (`SessionRegistry`) | `hasReceived=false` + seq `0`, `UINT32_MAX`, `0` wrap, `delta=0`, `0x80000000`, `0x80000001` | 1st (`0`, `MAX`) accepted & applied; `UINT32_MAX->0` accepted; `0`, `0x80000000`, `0x80000001` rejected | Pass: exact apply count & counters; Fail: first msg skipped or wrong wrap |
+| **I01** | Integration | `test_phase04_commit_ack_recovery` (`MasterRuntime`, `TrackRuntime`) | Drop `CommitAckV2` after `MASTER` in-mem commit; retry `CommitConfirmationV2` & reconnect `RegisterV2` | Re-issues `CommitAckV2`; `authorizedTracks_.size() == 1`; `TRACK` commits only after ACK | Pass: 1 slot, no collision, `BoundActive`; Fail: 2 slots or premature bind |
+| **I02** | Integration | `test_phase04_track_master_restarts` (`SessionRegistry`, `TrackRuntime`) | (a) Restart `TRACK` new `runtimeId` saved UID; (b) Restart `MASTER` unsaved vs saved; (c) Simultaneous live duplicate | (a) Auto re-binds 1 slot; (b) Unsaved waits in pending (0 frames); (c) Quarantined | Pass: fail-closed in (b)/(c), auto-rebind in (a); Fail: ghost slot or eviction |
+| **I03** | Integration | `test_phase04_threading_races` (`TrackPluginProcessor`, `MasterPluginProcessor`) | Rapid `setStateInformation` off-message thread pre/at/post `250 ms` + concurrent `~Processor()` teardown + active RT audio thread | Zero TSAN races, zero deadlock, zero audio-thread `join`/alloc, 0 leaked sockets | Pass: 100/100 stress iterations clean; Fail: hang, TSAN, or crash |
+| **I04** | Integration | `test_phase04_isolation_partial_rollback` (`MasterRuntime`, `UdsServer`) | Group collision on G2; isolate `T1, T2, T3` to G3 where `T3` drops/fails + `T1` disconnects mid-rollback | `T2` reverts cleanly to Project A; unreachable `T1` enters `Quarantined` (0 frames); Group 1/3 collision-free | Pass: zero split-brain telemetry; Fail: `T2` left bound to empty B or `T1` leaks |
+| **I05** | Interop | `test_phase04_legacy_v1_compat` (`SessionRegistry`) | Connect Phase 0.3 V1 packet to Phase 0.4 `MASTER`; collide w/ V2 live track; probe V2 -> V1 mock `MASTER` | V1 held in `legacyV1Quarantined_` (0 frames); live V2 collision rejected (no overwrite); V2 -> `Unsupported/Legacy` after 500 ms | Pass: zero V2 overwrite & 0 V1 pre-admit frames; Fail: V1 frame ingested |
+| **U04** | Unit (Ph 1) | `test_phase1_true_peak_spec` (`TruePeakDetector`) | Ref Signals 1–4 across `44.1..192 kHz` + sweep `0..0.99*fs` + coefficient CRC checks | `0xD1AA16E2` (BS.1770), `0x846C82EF` (Kaiser-48); exact Ref 1–4 outputs within table tolerances | Pass: exact CRC & ref tolerances across all 6 rates; Fail: > tol or sample peak fallback |
+| **D01** | DAW Manual | Logic Pro 11 Project A + `Save As` Project B + Save/Reopen | Follow Isolation workflow across Groups 1 & 2, Close/Reopen `.logicx`, crash/kill before save test | Saved tracks auto-restore cleanly in `Sealed`; unsaved crash fails closed into `Pending`; concurrent A+B isolated | Pass: 0 audio null diff, 0 cross-project telemetry; Fail: contamination |
+
+---
+
+## K. Audit Round 3 Correction Matrix
+
+| Audit Item | Issue Corrected | Section | Mapped Test |
+|---|---|---|---|
+| 1 | `CommitAckPayloadV2` field overlap resolved -> `72 B`, `uint64_t transactionId` (+56), `uint16_t finalAdmissionState` (+64), `uint8_t reserved[6]` (+66) | Sec E.2 | `U01` |
+| 2 | AUv2 persistence contradiction resolved -> Approach B chosen honestly (no sidecar disk conflict, explicit 4-stage & crash rules) | Sec C.1–C.2 | `I01, I02, D01` |
+| 3 | Kaiser-48 normalized frequency `fcNorm = 0.47`, 2x polyphase split, all 48 Kaiser taps + all 48 BS.1770 Table 3 taps & CRCs | Sec B.2–B.3 | `U04` |
+| 4 | Non-RT vs RT threading boundaries, non-message `setStateInformation`, unlock-before-`join()` destruction proof | Sec H.1–H.2 | `I03` |
+| 5 | Complete C++ declarations, sizes, alignments, and `offsetof` assertions for all **15** protocol structures | Sec E.2 | `U01` |
+| 6 | Real multi-state project-isolation protocol (`Prepare..Committed/Rollback/Quarantined`), partial reassociation rollback, unreachable Quarantine | Sec I.1 | `I04` |
+| 7 | True Peak Ref Signal 2 (`-3.0103 dBFS` sample, `0.0000 dBTP` analytical & `2x` exact), Ref 3 (`+3.0103 dBTP`), Ref 4 (`-0.6877 dBTP` `2x` ceiling) | Sec B.2 | `U04` |
+| 8 | Complete multi-tier Test Matrix separating Phase 0.3 executed vs Phase 0.4/1 planned/unexecuted tests | Sec J.1–J.2 | `U01–D01` |
+| 9 | Verified CRC32 hex vectors: V1 (`142 B`, `0xC9E1E4EB`), V2 (`147 B`, `0xEE459AAF`), V3 (`66 B`, `0xFF5D894C`) | Sec D.2 | `U02` |
+| 10 | Metadata first-message separation & unsigned `uint32_t` wraparound + `0x80000000` ambiguity handling | Sec F | `U03` |
+
+---
+
+## L. Remaining Limitations & Unverified Assumptions
+
+1. **AUv2 Host Disk Save Timing (Honest Limitation):** Logic Pro controls when `getStateInformation()` is written to `.logicx`. Admissions paired immediately before an unsaved crash/force-quit revert on reopen to pre-save disk state (`Pending` fail-closed approval required once).
+2. **Legacy Phase 0.3 `MASTER` Binary Probe Signature (`UNVERIFIED ON TARGET`):** Phase 0.3 `MASTER` ignores `RegisterV2 (7)` silently (`SessionRegistry::handlePacket()` returns `false`), leaving the UDS connection open without reply. Wait-for-`500ms`-timeout inference cannot distinguish an overloaded Phase 0.4 `MASTER` stalling `> 500 ms` from a Phase 0.3 `MASTER`; UI honestly reports `"V2 handshake timed out (Legacy v0.3 MASTER or unresponsive endpoint)"` rather than claiming definitive version proof.
+3. **EBU Tech 3341 / 3342 WAV Test Vector Execution (Phase 1 — NOT EXECUTED):** All Phase 1 DSP checks remain unimplemented specification math until Phase 0.4 passes and Phase 1 is explicitly authorized.
+
+---
+
+**PHASE 0.4 IMPLEMENTATION NOT AUTHORIZED.**  
+**PHASE 1 IMPLEMENTATION NOT AUTHORIZED.**

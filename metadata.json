@@ -1,0 +1,6 @@
+{
+  "name": "MIXING DOCTOR — Phase 0 Step 0.2",
+  "description": "Downloadable Step 0.2 source archive and standalone UTF-8 final report for MIXING DOCTOR.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

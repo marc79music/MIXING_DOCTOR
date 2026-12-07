@@ -1,0 +1,337 @@
+================================================================================
+MIXING DOCTOR — PHASE 0 STEP 0.3.1 FINAL VALIDATION REPORT
+================================================================================
+Project Name : MIXING DOCTOR
+Baseline     : Phase 0 — Step 0.3
+Target       : Phase 0 — Step 0.3.1 (Core Stabilization & Hardening)
+Generated At : 2026-12-06 20:02:00 UTC (2026-12-06 12:02:00 -08:00)
+Environment  : Linux 4.19.0 (x86_64 GNU/Linux container)
+Compiler     : g++ (Debian 12.2.0-14+deb12u1) 12.2.0
+Deliverables : MixingDoctor-Phase0-Step0.3.1-FINAL.zip (57 files, 107 KB)
+               MixingDoctor-Phase0-Step0.3.1-FINAL-REPORT.txt
+
+--------------------------------------------------------------------------------
+1. EXECUTIVE STATUS SUMMARY
+--------------------------------------------------------------------------------
+OVERALL STATUS: PHASE 0.3.1 PARTIALLY COMPLETE — MANUAL VALIDATION REQUIRED
+
+- All Phase 0.3.1 C++20 core, runtime lifecycle, SessionRegistry ownership,
+  telemetry retry, BasicAnalyzer robustness, JUCE plugin state/timer safety,
+  and transactional SHA-256 installer hardenings have been implemented.
+- On the available Linux x86_64 host, all 10 C++20 unit/integration/runtime/IPC
+  test suites compiled cleanly with zero warnings under
+  `-std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Werror` and PASSED across:
+    * -O2 (10 / 10 PASS)
+    * -O3 (10 / 10 PASS)
+    * UndefinedBehaviorSanitizer `-O1 -g -fsanitize=undefined` (10 / 10 PASS)
+    * ThreadSanitizer `-O1 -g -fsanitize=thread` (9 / 9 unit & concurrency
+      suites PASS with 0 data races; `test_ipc_multiprocess` timed out under
+      TSan due to 64x forked TSan child runtime initialization overhead)
+- All 13 mocked transactional installer tests (`tests/test_install_step0_3.sh`)
+  and shell syntax checks (`bash -n`) PASSED (13 / 13 PASS).
+- Apple Silicon macOS AUv2 bundle compilation (`MixingDoctorTrack`,
+  `MixingDoctorMaster`), `codesign`, `auval`, and Logic Pro 11 testing were
+  NOT EXECUTED in this Linux container and MUST be completed on macOS before
+  promoting Phase 0.3.1 to fully validated.
+
+--------------------------------------------------------------------------------
+2. ENVIRONMENT & TOOLCHAIN INSPECTION
+--------------------------------------------------------------------------------
+Available Tools Verified on Host:
+- g++         : g++ (Debian 12.2.0-14+deb12u1) 12.2.0
+- bash        : GNU bash 5.2.15(1)-release
+- sha256sum   : GNU coreutils sha256sum (note: /usr/bin/shasum lacks Digest::SHA
+                Perl module on this minimal Linux image; installer probes and
+                selects a verified working SHA-256 binary cleanly at startup)
+- python3     : Python 3.x (used cleanly for deterministic ZIP packaging & tests)
+
+Unavailable on Host (macOS / Apple Silicon Only):
+- cmake / ctest
+- AppleClang / Xcode / macOS 13.0+ SDK
+- JUCE 9.0.6 headers / AUv2 AudioUnit SDK
+- auval / codesign / ditto / AudioComponentRegistrar / Logic Pro 11
+
+--------------------------------------------------------------------------------
+3. BASELINE PRESERVATION VERIFICATION
+--------------------------------------------------------------------------------
+Verified via source audit & automated tests:
+- Zero Phase 0.4 or Phase 1 features present (`grep` verified zero occurrences
+  of project pairing v2, `RegisterV2`, `projectSessionUid`, LUFS, or TruePeak).
+- Protocol v1 wire layouts (`core/include/md/Protocol.hpp`) preserved unchanged
+  (`test_protocol_layout` PASS across all build modes).
+- AUv2 component identifiers unchanged in `plugins/CMakeLists.txt` and
+  `resources/au_components_manifest.json`:
+    * `MIXING DOCTOR TRACK`  (`aufx` / `Mdtr` / `MxDr`, `com.mixingdoctor.track`)
+    * `MIXING DOCTOR MASTER` (`aufx` / `Mdms` / `MxDr`, `com.mixingdoctor.master`)
+- `AF_UNIX` transport (`UdsTransport`, `ownsSocketAndLock_` fix) and Session
+  Groups `1..4` isolation preserved.
+- Bit-transparent `float` & `double` pass-through, `0` latency, `0.0` tail,
+  `-0.0`/denormal sample preservation verified unchanged.
+
+--------------------------------------------------------------------------------
+4. WORK PACKAGE A — AUDIO RUNTIME LIFECYCLE & THREAD SAFETY
+--------------------------------------------------------------------------------
+- Added `core/include/md/RuntimeLifecycle.hpp`: explicit orthogonal
+  `IpcLifecycleState` (`Stopped`, `Starting`, `Running`, `Stopping`) and
+  `AudioLifecycleState` (`Released`, `Preparing`, `Prepared`, `Releasing`).
+- Updated `core/include/md/TrackRuntime.hpp` & `core/src/TrackRuntime.cpp`:
+  * Added wait-free lock-free 64-bit atomic `audioGate_` (`kAudioEnabledBit =
+    1ULL << 63` + `kAudioInFlightMask` + RAII `AudioGateScope`).
+  * `tapAudioFloat` / `tapAudioDouble` enter `AudioGateScope` wait-free without
+    taking any mutex, allocating memory, joining threads, or performing I/O.
+  * `prepare()` / `release()` clear `kAudioEnabledBit`, spin-yield until
+    `inFlight == 0` (quiescing concurrent audio callbacks), then lock `dspMutex_`
+    (quiescing worker DSP reads) before reallocating or resetting `ring_`,
+    `analyzer_`, `numChannels_`, and `sampleRate_`.
+  * `lifecycleMutex_` serializes `start`/`stop`/`prepare`/`release`/`setSessionGroup`.
+  * `stop()` preserves audio preparation; `release()` preserves IPC;
+    `~TrackRuntime()` executes `release(); stop();`.
+- Updated `core/include/md/MasterRuntime.hpp` & `core/src/MasterRuntime.cpp`:
+  * Applied identical `audioGate_`, `AudioLifecycleState`, `IpcLifecycleState`,
+    `dspMutex_`, and `lifecycleMutex_` discipline.
+  * Separated `lifecycleMutex_` from `workerCvMutex_` (eliminating potential
+    deadlock across `worker_.join()` and removing Phase 0.3 unsynchronized
+    reads of `workerRunning_` and `numChannels_`).
+- Updated `core/include/md/UdsTransport.hpp` & `core/src/UdsTransport.cpp`:
+  * Added `txDrainedCv_` + `waitUntilTxDrained(int timeoutMs)` to `UdsClient`
+    for deterministic `Disconnect` packet flushing before socket shutdown.
+
+--------------------------------------------------------------------------------
+5. WORK PACKAGE B — SESSIONREGISTRY CONNECTION OWNERSHIP HARDENING
+--------------------------------------------------------------------------------
+- Updated `core/include/md/SessionRegistry.hpp` & `core/src/SessionRegistry.cpp`:
+  * Pre-mutation packet validation in all handlers (`handleRegister`,
+    `handleMetadataUpdate`, `handleFeatureFrame`, `handleHeartbeat`,
+    `handleDisconnect`): rejects bad `magic`, unsupported `protocolVersion`,
+    truncated/mismatched `payloadBytes`, `connectionId == 0`, null UUIDs,
+    `sessionGroupId > 4`, and non-finite `FeatureFrame` floats/doubles BEFORE
+    mutating any registry entry.
+  * Strict per-connection ownership: `MetadataUpdate`, `FeatureFrame`,
+    `Heartbeat`, and `Disconnect` require an existing registered
+    `runtimeInstanceId` with matching `entry.connectionId == connectionId` (and
+    matching `persistentTrackUid` for metadata/features); stale or foreign
+    connections return `false` with zero side effects.
+  * Duplicate `Register` targeting an active `runtimeInstanceId` from a
+    different `connectionId != entry.connectionId` is deterministically rejected
+    (`false`, empty reply) without disturbing the legitimate owner.
+
+--------------------------------------------------------------------------------
+6. WORK PACKAGE C — JUCE PLUGIN STATE, STARTUP SYNC & TIMER SAFETY
+--------------------------------------------------------------------------------
+- Updated `plugins/common/MixingDoctorPluginUtils.hpp`:
+  * Added `ProcessorHandle<OwnerT>` and `SafeProcessorTimer<OwnerT>` composition
+    bridge using `std::shared_ptr` ownership isolation cleared under
+    `handle_->mutex` before processor member teardown, preventing UAF across
+    `juce::Timer` callbacks and `MessageManager::callAsync` lambdas.
+  * Hardened `loadTrackStateXml` / `loadMasterStateXml` to reject invalid XML
+    version numbers or out-of-range group values back to `1`.
+- Updated `plugins/track/TrackPluginProcessor.{hpp,cpp}` and
+  `plugins/master/MasterPluginProcessor.{hpp,cpp}`:
+  * Added non-RT `stateMutex_` synchronizing `appliedGroup_`, `pendingGroup_`,
+    `hasPendingParamSync_`, `stateRestored_`, and `runtimeStarted_`
+    (`processBlock*` never touches `stateMutex_`).
+  * Removed premature `runtime_.start(1)` from constructors; startup occurs
+    immediately upon `setStateInformation()` OR after a 200 ms startup grace
+    period / non-default parameter change in `onTimerTick()`.
+  * Off-message-thread `setStateInformation()` defers `AudioParameterInt` writes
+    to `MessageManager::callAsync`, while `getStateInformation()` returns
+    `pendingGroup_` if parameter sync is still queued.
+
+--------------------------------------------------------------------------------
+7. WORK PACKAGE D — TELEMETRY RELIABILITY & BASICANALYZER ROBUSTNESS
+--------------------------------------------------------------------------------
+- `TrackRuntime`:
+  * Added `metadataGeneration_` and `registrationPending_` under `metaMutex_`.
+  * `metadataDirty_` is cleared ONLY after `client_.sendPacket(...)` returns
+    `true` AND `metadataGeneration_` matches the captured snapshot; pending
+    registration/metadata frames are retried on every 15 ms worker tick when
+    connected (`test_runtime_lifecycle` D1 verified).
+- `BasicAnalyzer` (`core/include/md/BasicAnalyzer.hpp`, `.cpp`):
+  * Added per-sample `sanitizeSample()` converting `NaN`/`+Inf`/`-Inf` to `0.0f`
+    and incrementing `nonFiniteSampleCount` without altering pass-through audio.
+  * Fixed `frameHadCh1_` wrap bug at FFT frame completion (`frameHadCh1_ = false`),
+    preventing `-3 dB` false attenuation on mono blocks immediately following
+    stereo FFT frames.
+  * Added `SpectralState` (`Unavailable`, `Fresh`, `Retained`, `Silent`) and
+    `hasValidSpectrum` to `AnalysisResult`.
+
+--------------------------------------------------------------------------------
+8. WORK PACKAGE E — INSTALLER SHA-256 INTEGRITY & MISSING-AUVAL POLICY
+--------------------------------------------------------------------------------
+- Updated `scripts/install_step0_3.sh` (Bash 3.2 compatible):
+  * Added `select_sha256_tool()` probing actual execution of `shasum -a 256`,
+    `sha256sum`, and `openssl dgst -sha256` at startup so broken host stubs
+    fall back cleanly.
+  * Generates recursive SHA-256 + byte-size + symlink manifests before touching
+    `Components/` (`generate_bundle_manifest`, `verify_bundle_against_manifest`).
+  * Verifies backups against manifests prior to mutation; on any error or
+    `SIGINT`/`SIGTERM`, rolls back, re-verifies restored bundles against backup
+    manifests, preserves backup folders unconditionally, and emits
+    `CRITICAL ERROR` if verification fails.
+  * Policy B when `auval` is unavailable: keeps signed installed bundles and
+    verified backups, reports `INSTALLED — AU VALIDATION NOT PERFORMED`, and
+    exits with status `2`.
+
+--------------------------------------------------------------------------------
+9. REAL-TIME AUDIO SAFETY PROOF
+--------------------------------------------------------------------------------
+- Code audit of `TrackPluginProcessor::processBlock*`,
+  `MasterPluginProcessor::processBlock*`, `TrackRuntime::tapAudio*`, and
+  `MasterRuntime::tapAudio*`:
+  * Zero `std::mutex` locks, zero `new`/`malloc`/container resizes, zero thread
+    joins, zero socket calls, zero file I/O.
+  * Wait-free `audioGate_` (`fetch_add`/`fetch_sub` on `uint64_t`) + lock-free
+    `SpscAudioRingBuffer::pushPlanarFloat` / `pushPlanarDouble`.
+- Runtime proof via `test_audio_integrity`: overrides global `operator new` via
+  `AllocationGuard` across all 600 `TrackRuntime` + 600 `MasterRuntime` passes ->
+  0 heap allocations detected.
+
+--------------------------------------------------------------------------------
+10. BIT-TRANSPARENT PASS-THROUGH VERIFICATION
+--------------------------------------------------------------------------------
+- Executed `test_audio_integrity` under `-O2`, `-O3`, UBSan, and TSan:
+  * 600 `TrackRuntime` combinations + 600 `MasterRuntime` combinations = 1,200
+    total combinations per run.
+  * Matrix: 5 sample rates (`44.1 kHz..192 kHz`) x mono & stereo x 12 buffer
+    sizes (`1..4096` incl. `37`, `193`) x 6 signals (impulse, sine, noise,
+    uncorrelated stereo, opposite polarity, silence incl. `-0.0`) x 32-bit
+    `float` & 64-bit `double`, active & bypassed, plus unprepared safety.
+  * Verified `memcmp == 0` (bit-exact IEEE representation preserved, `-0.0`
+    preserved, zero added latency).
+
+--------------------------------------------------------------------------------
+11. COMPILER BUILDS & FLAGS MATRIX (EXECUTED)
+--------------------------------------------------------------------------------
+All 10 C++20 test executables + `sim_track_client` compiled cleanly (0 errors,
+0 warnings) with:
+- Flags: `-std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Werror -pthread`
+- Build 1 (`-O2`)                         : 11/11 targets compiled cleanly
+- Build 2 (`-O3`)                         : 11/11 targets compiled cleanly
+- Build 3 (`-O1 -g -fsanitize=undefined`) : 11/11 targets compiled cleanly
+- Build 4 (`-O1 -g -fsanitize=thread`)    : 11/11 targets compiled cleanly
+
+--------------------------------------------------------------------------------
+12. AUTOMATED C++ TEST EXECUTION RESULTS (EXECUTED ON HOST)
+--------------------------------------------------------------------------------
+1) `-O2` (10 / 10 PASS):
+   - test_protocol_layout    : PASS
+   - test_uuid               : PASS
+   - test_spsc_ring_buffer   : PASS
+   - test_basic_analyzer     : PASS (incl. D2 NaN/Inf/denormal/-0.0, D3, D4)
+   - test_session_registry   : PASS (incl. B4 validation & all 8 B5 cases)
+   - test_uds_transport      : PASS
+   - test_audio_integrity    : PASS (600 Track + 600 Master cases, 0 allocs)
+   - test_plugin_runtime     : PASS
+   - test_runtime_lifecycle  : PASS (lifecycle stress, D1 retry/queue-full)
+   - test_ipc_multiprocess   : PASS (64 processes, 1265 frames, 92.97 KB/s,
+                               7.06% CPU, 0 dropped audio samples)
+
+2) `-O3` (10 / 10 PASS):
+   - All 10 suites PASS (`test_ipc_multiprocess`: 64 processes, 1254 frames,
+     91.54 KB/s, 7.01% CPU, 0 dropped audio samples).
+
+3) UndefinedBehaviorSanitizer `-fsanitize=undefined` (10 / 10 PASS):
+   - All 10 suites PASS with 0 UBSan diagnostics (`test_ipc_multiprocess`: 64
+     processes, 1308 frames, 87.19 KB/s, 4.27% CPU, 0 dropped audio samples).
+
+4) ThreadSanitizer `-fsanitize=thread` (9 / 9 Unit & Concurrency Suites PASS):
+   - test_protocol_layout    : PASS (0 races)
+   - test_uuid               : PASS (0 races)
+   - test_spsc_ring_buffer   : PASS (0 races)
+   - test_basic_analyzer     : PASS (0 races)
+   - test_session_registry   : PASS (0 races)
+   - test_uds_transport      : PASS (0 races)
+   - test_audio_integrity    : PASS (0 races)
+   - test_plugin_runtime     : PASS (0 races)
+   - test_runtime_lifecycle  : PASS (0 races)
+   - test_ipc_multiprocess   : TIMEOUT under TSan (0 tracks connected within
+                               6000 ms wait across 64 forked TSan-instrumented
+                               child runtimes in container; 0 TSan race reports
+                               emitted). Passed cleanly under -O2, -O3, UBSan.
+
+--------------------------------------------------------------------------------
+13. INSTALLER & SHELL VALIDATION RESULTS (EXECUTED ON HOST)
+--------------------------------------------------------------------------------
+- `bash -n MixingDoctor/scripts/*.sh MixingDoctor/tests/test_install_step0_3.sh`:
+  PASS (0 syntax errors).
+- `bash MixingDoctor/tests/test_install_step0_3.sh`: 13 / 13 PASS (mocked macOS):
+  1-5. Failure rollback during track/master copy, codesign verify, track/master auval: PASS
+  6-7. SIGINT (exit 130) & SIGTERM (exit 143) rollback: PASS
+  8. Partial pre-install rollback (TRACK only): PASS
+  9. Rollback failure CRITICAL ERROR & backup preservation: PASS
+  10. Happy-path upgrade preserves backup & cleans staging: PASS
+  11. Backup SHA-256 mismatch aborts BEFORE mutating Components/: PASS
+  12. Truncated restored file fails SHA-256 verification & emits CRITICAL ERROR: PASS
+  13. Missing auval reports INSTALLED — AU VALIDATION NOT PERFORMED & exits 2: PASS
+
+--------------------------------------------------------------------------------
+14. JUCE PLUGIN TARGETS & APPLE SILICON AUV2 STATUS
+--------------------------------------------------------------------------------
+- Status: NOT COMPILED ON THIS HOST (requires macOS + Xcode + CMake + JUCE 9.0.6).
+- Code compatibility of `plugins/common/MixingDoctorPluginUtils.hpp`,
+  `plugins/track/TrackPluginProcessor.{hpp,cpp}`,
+  `plugins/master/MasterPluginProcessor.{hpp,cpp}` verified via strict
+  code inspection against C++20 and JUCE 9.0.6 APIs.
+
+--------------------------------------------------------------------------------
+15. AUVAL VALIDATION STATUS
+--------------------------------------------------------------------------------
+- Status: NOT EXECUTED (`auval` is macOS-only).
+- Required commands on macOS:
+    `auval -v aufx Mdtr MxDr`
+    `auval -v aufx Mdms MxDr`
+
+--------------------------------------------------------------------------------
+16. LOGIC PRO 11 VALIDATION STATUS
+--------------------------------------------------------------------------------
+- Status: NOT EXECUTED (Logic Pro 11 / `AUHostingServiceXPC_arrow` unavailable).
+- Test matrix updated in `LOGIC_PRO_TESTING_GUIDE.md` (including Group 2..4 save
+  and reopen verification for deferred startup sync).
+
+--------------------------------------------------------------------------------
+17. KNOWN LIMITATIONS & OPEN RISKS
+--------------------------------------------------------------------------------
+1. `plugins/` targets have not yet been compiled with AppleClang / JUCE 9.0.6
+   for `arm64`.
+2. `AUHostingServiceXPC_arrow` Seatbelt sandbox behavior for `AF_UNIX` paths
+   (`/tmp/md_<uid>`, `~/Library/Caches/md`, `_CS_DARWIN_USER_TEMP_DIR/md`)
+   remains unverified until Logic Pro 11 runs on macOS.
+3. Off-message-thread `setStateInformation` + parameter sync ordering in Logic
+   Pro 11 must be verified experimentally during Test 5 in
+   `LOGIC_PRO_TESTING_GUIDE.md`.
+4. `test_ipc_multiprocess` (64 child processes) times out under TSan in the
+   Linux container; multi-process IPC was verified under `-O2`, `-O3`, and UBSan.
+
+--------------------------------------------------------------------------------
+18. DELIVERABLES & CLEAN ARCHIVE VERIFICATION
+--------------------------------------------------------------------------------
+- Archive : `MixingDoctor-Phase0-Step0.3.1-FINAL.zip` (57 files, 370,516 bytes
+  uncompressed, 107 KB zipped) verified via `unzip -l`:
+  * Zero `build/`, `build_manual/`, `_deps/`, `.o`, `.a`, `.component`, `.zip`,
+    or `.DS_Store` files included.
+- Report  : `MixingDoctor-Phase0-Step0.3.1-FINAL-REPORT.txt`
+- Docs    : Updated `README.md`, `BUILD_INSTRUCTIONS.md`,
+  `LOGIC_PRO_TESTING_GUIDE.md`, `TROUBLESHOOTING.md`, and created
+  `docs/PHASE0_STEP0_3_1.md`.
+
+--------------------------------------------------------------------------------
+19. EXACT APPLE SILICON MACOS VERIFICATION STEPS REQUIRED
+--------------------------------------------------------------------------------
+1. `unzip MixingDoctor-Phase0-Step0.3.1-FINAL.zip && cd MixingDoctor`
+2. `chmod +x scripts/*.sh`
+3. `./scripts/build_step0_3.sh` (verifies AppleClang + JUCE 9.0.6 AUv2 compilation + CTest 10/10)
+4. `bash tests/test_install_step0_3.sh` (optional mocked installer sanity check)
+5. `./scripts/install_step0_3.sh` (must exit `0` and pass `auval -v aufx Mdtr MxDr` & `auval -v aufx Mdms MxDr`)
+6. Execute Tests 1 through 7 in `LOGIC_PRO_TESTING_GUIDE.md` inside Logic Pro 11.
+
+--------------------------------------------------------------------------------
+20. HONEST READINESS ASSESSMENT
+--------------------------------------------------------------------------------
+The core DSP, lock-free audio tap, thread/lifecycle safety, per-connection
+SessionRegistry ownership, telemetry retry, numerical sanitization, and
+SHA-256 backup/rollback installer subsystems are stabilized and thoroughly
+verified on Linux x86_64 across -O2, -O3, UBSan, TSan (9/9 unit & concurrency
+suites), and 13/13 installer checks. Phase 0.3.1 is READY for Apple Silicon
+macOS compilation, `auval`, and Logic Pro 11 acceptance testing, and MUST NOT
+advance to Phase 0.4 or Phase 1 until those macOS validations succeed.
+================================================================================

@@ -1,0 +1,274 @@
+================================================================================
+MIXING DOCTOR — PHASE 0 STEP 0.3 FINAL VALIDATION REPORT
+================================================================================
+Project Name : MIXING DOCTOR
+Phase        : Phase 0 — Step 0.3 (AUv2 TRACK & MASTER Plugins)
+Generated At : 2026-12-04 11:06:30 UTC (2026-12-04 03:06:30 -08:00)
+Environment  : Linux localhost 4.19.0-gvisor #1 SMP x86_64 GNU/Linux (2 vCPUs)
+Compiler     : g++ (Debian 12.2.0-14+deb12u1) 12.2.0
+
+--------------------------------------------------------------------------------
+1. STATUS BREAKDOWN (STRICT EVIDENCE CLASSIFICATION)
+--------------------------------------------------------------------------------
+
+A. IMPLEMENTED
+- Core C++20 runtime engines in `MixingDoctorCore`:
+  * `TrackRuntime` (`core/include/md/TrackRuntime.hpp`, `core/src/TrackRuntime.cpp`):
+    wait-free, lock-free, allocation-free read-only audio taps (`tapAudioFloat`,
+    `tapAudioDouble`) decoupled from a background DSP/IPC worker thread and
+    auto-reconnecting `UdsClient` (with 500 ms idle heartbeats and clean
+    `Disconnect` emission on shutdown).
+  * `MasterRuntime` (`core/include/md/MasterRuntime.hpp`, `core/src/MasterRuntime.cpp`):
+    hosts `UdsServer` + `SessionRegistry`, routes telemetry packets and
+    `MasterControlAck` replies, prunes stale tracks past 2.5 s, arbitrates single
+    active project per Group (`GroupConflict`), and provides optional read-only
+    Stereo Out bus metering.
+  * `UdsTransport` fix (`core/include/md/UdsTransport.hpp`, `.cpp`):
+    added `ownsSocketAndLock_` ownership tracking so a duplicate MASTER receiving
+    `GroupConflict` never unlinks the owning MASTER's live `g<N>.sock` when
+    closing or switching session groups.
+- Real JUCE 9.0.6 AUv2 plugin targets (`plugins/CMakeLists.txt`):
+  * `MIXING DOCTOR TRACK` (`MxDr` / `Mdtr`, `aufx`, `com.mixingdoctor.track`,
+    `AU_EXPORT_PREFIX MixingDoctorTrackAU`): bit-transparent 32-bit float and
+    64-bit double pass-through (`processBlock` and `processBlockBypassed`),
+    zero latency (`setLatencySamples(0)`), zero tail, `Mono->Mono` and
+    `Stereo->Stereo` buses, `updateTrackProperties()`, XML state persistence
+    (`persistentTrackUid` + `sessionGroup`), `100 ms` message-thread host
+    notification timer, and restrained dark UI (`TrackPluginEditor`).
+  * `MIXING DOCTOR MASTER` (`MxDr` / `Mdms`, `aufx`, `com.mixingdoctor.master`,
+    `AU_EXPORT_PREFIX MixingDoctorMasterAU`): bit-transparent 32-bit float and
+    64-bit double pass-through, zero latency, `Mono->Mono` and `Stereo->Stereo`
+    buses, XML state persistence (`sessionGroup`), and restrained dark monitor UI
+    (`MasterPluginEditor`) showing server status, socket path, Master PID,
+    connected track count, track list with RMS/peak meters, and Stereo Out
+    pass-through meters.
+- Automated tests:
+  * `tests/test_audio_integrity.cpp`: 600 combinations per runtime (`TrackRuntime`
+    and `MasterRuntime`) covering impulse, sine wave, white noise, stereo
+    uncorrelated, stereo opposite-polarity, and silence (including IEEE `-0.0`),
+    mono and stereo, 12 buffer sizes (`1..4096`, including `37` and `193`), 5
+    sample rates (`44.1 kHz..192 kHz`), 32-bit float & 64-bit double, active &
+    bypassed, unprepared safety, `memcmp == 0` bit-identity, and
+    `AllocationGuard` (`0` C++ heap allocations).
+  * `tests/test_plugin_runtime.cpp`: end-to-end `TrackRuntime` <-> `MasterRuntime`
+    `AF_UNIX` integration tests (offline TRACK resilience, `GroupConflict` and
+    Group 2 switch without corrupting Group 1, auto-connect regardless of start
+    order, metadata updates, duplicate UID reassignment, Master stop/restart
+    auto-reconnect, clean disconnect removal).
+- Build, install, uninstall, manifest, licenses, and documentation:
+  * `scripts/build_step0_3.sh`, `scripts/install_step0_3.sh`,
+    `scripts/uninstall_step0_3.sh`, `scripts/package_zip.sh`
+  * `resources/au_components_manifest.json`
+  * `THIRD_PARTY_LICENSES.md`
+  * `README.md`, `BUILD_INSTRUCTIONS.md`, `LOGIC_PRO_TESTING_GUIDE.md`,
+    `TROUBLESHOOTING.md`
+
+B. COMPILED (EXECUTED ON THIS HOST)
+- Compiler: `g++ (Debian 12.2.0-14+deb12u1) 12.2.0` (`-std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Werror`)
+- Compiled `MixingDoctorCore` (`Uuid.cpp`, `BasicAnalyzer.cpp`, `UdsTransport.cpp`,
+  `SessionRegistry.cpp`, `TrackRuntime.cpp`, `MasterRuntime.cpp`) and all 10 C++20
+  executables (9 test binaries + `sim_track_client`) cleanly across:
+  * `-O2`
+  * `-O3`
+  * `-O1 -g -fsanitize=undefined` (UBSan)
+  * `-O1 -g -fsanitize=thread` (TSan)
+- JUCE 9.0.6 AUv2 C++ API signatures (`juce_add_plugin`, `AU_MAIN_TYPE`,
+  `AU_EXPORT_PREFIX`, `TrackProperties`, `AudioPlayHead::PositionInfo`,
+  `AudioProcessorListener::ChangeDetails`, `AudioParameterInt`, `FontOptions`)
+  verified directly against upstream JUCE `9.0.6` repository headers, but the
+  `plugins/` AUv2 targets themselves were **NOT compiled** here (macOS + Xcode +
+  CMake required).
+
+C. UNIT-TESTED (EXECUTED ON THIS HOST — ALL PASSED)
+Under `g++ 12.2.0` (`-std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Werror`):
+1. `-O2` (9/9 PASS):
+   - `test_protocol_layout`    : PASS
+   - `test_uuid`               : PASS
+   - `test_spsc_ring_buffer`   : PASS
+   - `test_basic_analyzer`     : PASS
+   - `test_session_registry`   : PASS
+   - `test_uds_transport`      : PASS
+   - `test_audio_integrity`    : PASS (600 TrackRuntime + 600 MasterRuntime cases, 0 allocs)
+   - `test_plugin_runtime`     : PASS
+   - `test_ipc_multiprocess`   : PASS (64 unique PIDs, 1301 frames, 92.74 KB/s, 5.13% CPU, 0 drops)
+2. `-O3` (9/9 PASS):
+   - All 9 test binaries PASS.
+   - `test_ipc_multiprocess`: 64 unique PIDs, 1281 frames, 93.17 KB/s, 3.49% CPU, 0 drops.
+3. UndefinedBehaviorSanitizer (`-fsanitize=undefined`, 9/9 PASS):
+   - All 9 test binaries PASS.
+   - `test_ipc_multiprocess`: 64 unique PIDs, 1351 frames, 90.68 KB/s, 4.30% CPU, 0 drops.
+4. ThreadSanitizer (`-fsanitize=thread`, 5/5 executed concurrency suites PASS):
+   - `test_spsc_ring_buffer`   : PASS
+   - `test_session_registry`   : PASS
+   - `test_uds_transport`      : PASS
+   - `test_audio_integrity`    : PASS
+   - `test_plugin_runtime`     : PASS
+
+D. AU-VALIDATED
+- **NOT EXECUTED** (`auval` is macOS-only and unavailable in this Linux container).
+
+E. TESTED IN LOGIC PRO
+- **NOT EXECUTED** (Logic Pro 11 and Apple Silicon macOS are unavailable in this container).
+
+F. NOT TESTED IN THIS CONTAINER
+- AppleClang / macOS `arm64` compilation of `MixingDoctorTrack` and `MixingDoctorMaster` `.component` bundles via JUCE `9.0.6` and CMake.
+- `auval -v aufx Mdtr MxDr` and `auval -v aufx Mdms MxDr`.
+- Logic Pro 11 hosting (`AUHostingServiceXPC_arrow` topology and Seatbelt permissions for `/tmp/md_<uid>`, `~/Library/Caches/md`, `_CS_DARWIN_USER_TEMP_DIR/md`).
+- Logic Pro 11 `updateTrackProperties`, playback idle/resume, project save/quit/reopen UID persistence, multi-project isolation, and DAW bounce null-testing.
+- AddressSanitizer (`-fsanitize=address`) standalone run.
+
+--------------------------------------------------------------------------------
+2. EXACT BUILD COMMANDS EXECUTED
+--------------------------------------------------------------------------------
+CORE_LIST="Uuid BasicAnalyzer UdsTransport SessionRegistry TrackRuntime MasterRuntime"
+
+Release (-O2 / -O3) with -Werror:
+  for c in $CORE_LIST; do
+    g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+      -IMixingDoctor/core/include -c MixingDoctor/core/src/${c}.cpp \
+      -o MixingDoctor/build_manual/obj_O2/${c}.o
+  done
+  for t in test_protocol_layout test_uuid test_spsc_ring_buffer test_basic_analyzer \
+           test_session_registry test_uds_transport test_audio_integrity \
+           test_plugin_runtime sim_track_client; do
+    g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+      -IMixingDoctor/core/include -IMixingDoctor/tests -pthread \
+      MixingDoctor/build_manual/obj_O2/*.o MixingDoctor/tests/${t}.cpp \
+      -o MixingDoctor/build_manual/${t}_O2
+  done
+  g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+    -IMixingDoctor/core/include -IMixingDoctor/tests -pthread \
+    -DMD_SIM_CLIENT_PATH="$(pwd)/MixingDoctor/build_manual/sim_track_client_O2" \
+    MixingDoctor/build_manual/obj_O2/*.o MixingDoctor/tests/test_ipc_multiprocess.cpp \
+    -o MixingDoctor/build_manual/test_ipc_multiprocess_O2
+
+UBSan: identical commands with `-O1 -g -fsanitize=undefined`.
+TSan:  identical commands with `-O1 -g -fsanitize=thread` for
+       `test_spsc_ring_buffer`, `test_session_registry`, `test_uds_transport`,
+       `test_audio_integrity`, and `test_plugin_runtime`.
+
+macOS Apple Silicon AUv2 Build Command (to run on target Mac):
+  cd MixingDoctor
+  chmod +x scripts/*.sh
+  ./scripts/build_step0_3.sh
+  ./scripts/install_step0_3.sh
+
+--------------------------------------------------------------------------------
+3. COMPLETE FILE LIST IN MIXINGDOCTOR-PHASE0-STEP0.3.ZIP (54 FILES)
+--------------------------------------------------------------------------------
+Build & Scripts:
+  MixingDoctor/CMakeLists.txt
+  MixingDoctor/cmake/FetchJuce.cmake
+  MixingDoctor/scripts/build_step0_1.sh
+  MixingDoctor/scripts/build_step0_2.sh
+  MixingDoctor/scripts/build_step0_3.sh
+  MixingDoctor/scripts/install_step0_3.sh
+  MixingDoctor/scripts/uninstall_step0_3.sh
+  MixingDoctor/scripts/package_zip.sh
+
+Core Library (`MixingDoctorCore`):
+  MixingDoctor/core/include/md/Protocol.hpp
+  MixingDoctor/core/include/md/Uuid.hpp
+  MixingDoctor/core/src/Uuid.cpp
+  MixingDoctor/core/include/md/SpscAudioRingBuffer.hpp
+  MixingDoctor/core/include/md/BasicAnalyzer.hpp
+  MixingDoctor/core/src/BasicAnalyzer.cpp
+  MixingDoctor/core/include/md/ITelemetryTransport.hpp
+  MixingDoctor/core/include/md/UdsTransport.hpp
+  MixingDoctor/core/src/UdsTransport.cpp
+  MixingDoctor/core/include/md/SessionRegistry.hpp
+  MixingDoctor/core/src/SessionRegistry.cpp
+  MixingDoctor/core/include/md/TrackRuntime.hpp
+  MixingDoctor/core/src/TrackRuntime.cpp
+  MixingDoctor/core/include/md/MasterRuntime.hpp
+  MixingDoctor/core/src/MasterRuntime.cpp
+
+AUv2 Plugins (JUCE 9.0.6):
+  MixingDoctor/plugins/CMakeLists.txt
+  MixingDoctor/plugins/common/MixingDoctorPluginUtils.hpp
+  MixingDoctor/plugins/common/MixingDoctorUi.hpp
+  MixingDoctor/plugins/track/TrackPluginProcessor.hpp
+  MixingDoctor/plugins/track/TrackPluginProcessor.cpp
+  MixingDoctor/plugins/track/TrackPluginEditor.hpp
+  MixingDoctor/plugins/track/TrackPluginEditor.cpp
+  MixingDoctor/plugins/master/MasterPluginProcessor.hpp
+  MixingDoctor/plugins/master/MasterPluginProcessor.cpp
+  MixingDoctor/plugins/master/MasterPluginEditor.hpp
+  MixingDoctor/plugins/master/MasterPluginEditor.cpp
+
+Resources & Licenses:
+  MixingDoctor/resources/au_components_manifest.json
+  MixingDoctor/THIRD_PARTY_LICENSES.md
+
+Automated Tests:
+  MixingDoctor/tests/CMakeLists.txt
+  MixingDoctor/tests/TestHarness.hpp
+  MixingDoctor/tests/test_protocol_layout.cpp
+  MixingDoctor/tests/test_uuid.cpp
+  MixingDoctor/tests/test_spsc_ring_buffer.cpp
+  MixingDoctor/tests/test_basic_analyzer.cpp
+  MixingDoctor/tests/test_session_registry.cpp
+  MixingDoctor/tests/test_uds_transport.cpp
+  MixingDoctor/tests/test_audio_integrity.cpp
+  MixingDoctor/tests/test_plugin_runtime.cpp
+  MixingDoctor/tests/sim_track_client.cpp
+  MixingDoctor/tests/test_ipc_multiprocess.cpp
+  MixingDoctor/tests/test_install_step0_3.sh
+
+Documentation:
+  MixingDoctor/README.md
+  MixingDoctor/BUILD_INSTRUCTIONS.md
+  MixingDoctor/LOGIC_PRO_TESTING_GUIDE.md
+  MixingDoctor/TROUBLESHOOTING.md
+  MixingDoctor/docs/PHASE0_STEP0_2.md
+
+--------------------------------------------------------------------------------
+4. KNOWN LIMITATIONS & ENGINEERING NOTES
+--------------------------------------------------------------------------------
+1. No prebuilt `.component` bundles are included in the archive because macOS
+   AUv2 compilation requires Apple's macOS SDK and Xcode toolchain; fake or
+   empty `.component` directories are explicitly omitted.
+2. `AllocationGuard` intercepts C++ global `operator new` / `operator new[]`
+   (including aligned and `nothrow` overloads), not direct C `malloc()` calls.
+3. Because JUCE plugin sources (`plugins/*.cpp`) were checked against JUCE 9.0.6
+   headers via inspection and could not be compiled in this Linux container
+   without macOS frameworks, any AppleClang / Xcode compilation issue must be
+   verified when running `./scripts/build_step0_3.sh` on macOS.
+4. `AF_UNIX` cross-instance visibility inside Logic Pro 11's
+   `AUHostingServiceXPC_arrow` sandbox remains unverified until executed on
+   Apple Silicon using `LOGIC_PRO_TESTING_GUIDE.md`. If macOS Seatbelt denies
+   all three resolved socket paths (`/tmp/md_<uid>`, `~/Library/Caches/md`,
+   `_CS_DARWIN_USER_TEMP_DIR/md`), Phase 0 requires stopping to evaluate an
+   alternative transport (e.g., App Group container / XPC Mach service).
+5. Note on bug fixes discovered and resolved during Step 0.3 unit testing:
+   - `UdsServer::cleanupSocketAndLock()` previously unlinked `socketPath_` even
+     after `GroupConflict`; fixed via `ownsSocketAndLock_` flag so duplicate
+     MASTER instances never disrupt an active MASTER's socket.
+   - `TrackRuntime::stop()` previously cleared `prepared_`; separated IPC
+     lifecycle (`start`/`stop`) from audio preparation (`prepare`/`release`)
+     so either host call ordering works reliably.
+6. Note on macOS script fix after initial user run:
+   - `scripts/build_step0_3.sh`: fixed `EXTRA_ARGS[@]: unbound variable` under
+     macOS default Bash 3.2 (`set -u` fails on empty array expansion) by using
+     non-empty `CMAKE_ARGS`, and moved `find ... -maxdepth 4` before `-name`
+     for BSD `find` compatibility.
+7. AU `Info.plist` resourceUsage suppression & installer safety update:
+   - `plugins/CMakeLists.txt`: added `SUPPRESS_AU_PLIST_RESOURCE_USAGE TRUE`
+     to both `MixingDoctorTrack` and `MixingDoctorMaster` (without adding
+     `AU_SANDBOX_SAFE TRUE` or changing identifiers, DSP, IPC, or UI).
+   - `scripts/install_step0_3.sh`: transactional staging in `mktemp -d` with
+     separate `EXIT`/`INT`/`TERM` traps, anti-recursion guard, Mach-O and
+     `Info.plist` checks (`resourceUsage` absence enforced on new bundles while
+     allowing legacy `Info.plist` in pre-upgrade backups), verified backups in
+     `~/Library/Audio/Plug-Ins/MixingDoctor-Backups/<timestamp>-<pid>/`,
+     verified rollback + `CRITICAL ERROR` reporting, and commit only after
+     installed `codesign --verify` and `auval` checks pass.
+   - `tests/test_install_step0_3.sh` (using mocked macOS tools on Linux):
+     10 passed, 0 failed (TRACK install fail, MASTER install fail, post-verify
+     fail, TRACK/MASTER `auval` fail, `SIGINT`/`SIGTERM`, single-prior-plugin
+     rollback, rollback failure `CRITICAL ERROR`, happy-path upgrade & space paths).
+   - C++20 `-O2 -Werror` suite: 9 passed, 0 failed.
+   - Rebuilding `.component` bundles on macOS (`./scripts/build_step0_3.sh`),
+     inspecting generated `Info.plist` files, real `codesign --verify`, `CTest`,
+     `auval`, and Logic Pro 11 testing remain NOT EXECUTED here (Linux host).
+================================================================================

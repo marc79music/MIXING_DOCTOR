@@ -1,0 +1,29 @@
+{
+  "project": "MIXING DOCTOR",
+  "phase": "Phase 0 Step 0.3",
+  "version": "0.3.0",
+  "targetArchitecture": "arm64",
+  "minimumMacOS": "13.0",
+  "manufacturerCode": "MxDr",
+  "manufacturerName": "MixingDoctor",
+  "components": [
+    {
+      "productName": "MIXING DOCTOR TRACK",
+      "bundleIdentifier": "com.mixingdoctor.track",
+      "auMainType": "aufx",
+      "auSubType": "Mdtr",
+      "auExportPrefix": "MixingDoctorTrackAU",
+      "supportedBuses": ["Mono->Mono", "Stereo->Stereo"],
+      "latencySamples": 0
+    },
+    {
+      "productName": "MIXING DOCTOR MASTER",
+      "bundleIdentifier": "com.mixingdoctor.master",
+      "auMainType": "aufx",
+      "auSubType": "Mdms",
+      "auExportPrefix": "MixingDoctorMasterAU",
+      "supportedBuses": ["Mono->Mono", "Stereo->Stereo"],
+      "latencySamples": 0
+    }
+  ]
+}

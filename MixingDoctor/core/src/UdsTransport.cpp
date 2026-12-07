@@ -1,0 +1,901 @@
+#include "md/UdsTransport.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace md {
+
+namespace {
+
+constexpr std::size_t kMaxClientTxQueue = 128;
+constexpr std::size_t kMaxServerClientTxQueue = 64;
+constexpr int kPollTimeoutMs = 25;
+
+bool setNonBlockingAndCloexec(int fd) noexcept {
+    const int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || ::fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        return false;
+    }
+    const int fdFl = ::fcntl(fd, F_GETFD, 0);
+    if (fdFl < 0 || ::fcntl(fd, F_SETFD, fdFl | FD_CLOEXEC) < 0) {
+        return false;
+    }
+    return true;
+}
+
+void setNoSigPipe(int fd) noexcept {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+    (void)fd;
+#endif
+}
+
+ssize_t sendNoSigPipe(int fd, const void* buf, std::size_t len) noexcept {
+#ifdef MSG_NOSIGNAL
+    return ::send(fd, buf, len, MSG_NOSIGNAL);
+#else
+    return ::send(fd, buf, len, 0);
+#endif
+}
+
+bool verifyPeerUid(int clientFd) noexcept {
+    const uid_t myUid = ::geteuid();
+#if defined(__APPLE__)
+    uid_t peerUid = 0;
+    gid_t peerGid = 0;
+    if (::getpeereid(clientFd, &peerUid, &peerGid) != 0) {
+        return false;
+    }
+    return peerUid == myUid;
+#elif defined(__linux__)
+    struct ucred cred{};
+    socklen_t len = sizeof(cred);
+    if (::getsockopt(clientFd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
+        return false;
+    }
+    return cred.uid == myUid;
+#else
+    (void)clientFd;
+    (void)myUid;
+    return true;
+#endif
+}
+
+bool ensurePrivateDirectory(const std::string& dir, std::string& errOut) {
+    struct stat st{};
+    if (::lstat(dir.c_str(), &st) == 0) {
+        if (S_ISLNK(st.st_mode)) {
+            errOut = "Socket directory is a symlink (rejected): " + dir;
+            return false;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            errOut = "Socket path exists and is not a directory: " + dir;
+            return false;
+        }
+        if (st.st_uid != ::geteuid()) {
+            errOut = "Socket directory owned by different UID: " + dir;
+            return false;
+        }
+        if ((st.st_mode & 0777) != 0700) {
+            if (::chmod(dir.c_str(), 0700) != 0) {
+                errOut = "Failed to tighten directory permissions to 0700: " + dir;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (::mkdir(dir.c_str(), 0700) == 0) {
+        return true;
+    }
+    if (errno == EEXIST) {
+        return ensurePrivateDirectory(dir, errOut);
+    }
+    errOut = "mkdir(" + dir + ") failed: errno=" + std::to_string(errno);
+    return false;
+}
+
+std::vector<uint8_t> serializePacket(protocol::MessageType type,
+                                     uint32_t seq,
+                                     const void* payload,
+                                     uint32_t payloadBytes) {
+    std::vector<uint8_t> out(sizeof(protocol::PacketHeader) + payloadBytes);
+    protocol::PacketHeader hdr{};
+    hdr.magic = protocol::kProtocolMagic;
+    hdr.protocolVersion = protocol::kProtocolVersion;
+    hdr.messageType = static_cast<uint16_t>(type);
+    hdr.payloadBytes = payloadBytes;
+    hdr.sequenceNumber = seq;
+    std::memcpy(out.data(), &hdr, sizeof(hdr));
+    if (payloadBytes > 0 && payload != nullptr) {
+        std::memcpy(out.data() + sizeof(hdr), payload, payloadBytes);
+    }
+    return out;
+}
+
+enum class ParseResult {
+    Ok = 0,
+    NeedMoreData,
+    ProtocolError
+};
+
+ParseResult tryExtractPacket(std::vector<uint8_t>& rxBuffer, RawPacket& outPacket) {
+    if (rxBuffer.size() < sizeof(protocol::PacketHeader)) {
+        return ParseResult::NeedMoreData;
+    }
+
+    protocol::PacketHeader hdr{};
+    std::memcpy(&hdr, rxBuffer.data(), sizeof(hdr));
+
+    if (hdr.magic != protocol::kProtocolMagic ||
+        hdr.protocolVersion != protocol::kProtocolVersion ||
+        hdr.payloadBytes > protocol::kMaxPacketPayloadBytes) {
+        return ParseResult::ProtocolError;
+    }
+
+    const std::size_t totalBytes = sizeof(protocol::PacketHeader) + static_cast<std::size_t>(hdr.payloadBytes);
+    if (rxBuffer.size() < totalBytes) {
+        return ParseResult::NeedMoreData;
+    }
+
+    outPacket.header = hdr;
+    outPacket.payload.resize(hdr.payloadBytes);
+    if (hdr.payloadBytes > 0) {
+        std::memcpy(outPacket.payload.data(),
+                    rxBuffer.data() + sizeof(protocol::PacketHeader),
+                    hdr.payloadBytes);
+    }
+    rxBuffer.erase(rxBuffer.begin(), rxBuffer.begin() + static_cast<std::ptrdiff_t>(totalBytes));
+    return ParseResult::Ok;
+}
+
+std::string stripTrailingSlashes(std::string s) {
+    while (s.size() > 1 && s.back() == '/') {
+        s.pop_back();
+    }
+    return s;
+}
+
+} // namespace
+
+SocketPathResolution resolveAndPrepareSocketPaths(uint16_t sessionGroupId,
+                                                  const std::string& overrideDir) {
+    SocketPathResolution result;
+    const uint16_t clampedGroup = std::clamp<uint16_t>(sessionGroupId, 1, 4);
+    const std::string uidStr = std::to_string(static_cast<unsigned long>(::geteuid()));
+
+    std::vector<std::string> candidates;
+    if (!overrideDir.empty()) {
+        candidates.push_back(stripTrailingSlashes(overrideDir));
+    } else {
+        candidates.push_back("/tmp/md_" + uidStr);
+
+        if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+#if defined(__APPLE__)
+            candidates.push_back(stripTrailingSlashes(std::string(home)) + "/Library/Caches/md");
+#else
+            candidates.push_back(stripTrailingSlashes(std::string(home)) + "/.cache/md");
+#endif
+        }
+
+#if defined(__APPLE__)
+        char darwinTmp[256]{};
+        const std::size_t len = ::confstr(_CS_DARWIN_USER_TEMP_DIR, darwinTmp, sizeof(darwinTmp));
+        if (len > 0 && len < sizeof(darwinTmp)) {
+            candidates.push_back(stripTrailingSlashes(std::string(darwinTmp)) + "/md");
+        }
+#endif
+    }
+
+    constexpr std::size_t kMaxSunPath = sizeof(sockaddr_un::sun_path);
+    std::string diagLog;
+
+    for (const auto& dir : candidates) {
+        const std::string sock = dir + "/g" + std::to_string(clampedGroup) + ".sock";
+        const std::string lock = dir + "/g" + std::to_string(clampedGroup) + ".lock";
+
+        if (sock.size() + 1 > kMaxSunPath) {
+            diagLog += "[skip >sun_path] " + sock + "; ";
+            continue;
+        }
+
+        std::string dirErr;
+        if (!ensurePrivateDirectory(dir, dirErr)) {
+            diagLog += "[err] " + dirErr + "; ";
+            continue;
+        }
+
+        result.directory = dir;
+        result.socketPath = sock;
+        result.lockPath = lock;
+        result.valid = true;
+        result.diagnostic = diagLog + "[selected] " + sock;
+        return result;
+    }
+
+    result.valid = false;
+    result.diagnostic = diagLog.empty() ? "No socket directory candidates available" : diagLog;
+    return result;
+}
+
+// ============================================================================
+// UdsServer
+// ============================================================================
+
+UdsServer::~UdsServer() {
+    stop();
+}
+
+void UdsServer::setCallbacks(ServerPacketCallback onPacket, ServerDisconnectCallback onDisconnect) {
+    onPacket_ = std::move(onPacket);
+    onDisconnect_ = std::move(onDisconnect);
+}
+
+TransportBindStatus UdsServer::start(uint16_t sessionGroupId, const std::string& overrideDir) {
+    stop();
+
+    const SocketPathResolution paths = resolveAndPrepareSocketPaths(sessionGroupId, overrideDir);
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        diagnostic_ = paths.diagnostic;
+        if (!paths.valid) {
+            socketPath_.clear();
+            lockPath_.clear();
+            bindStatus_.store(TransportBindStatus::PermissionError, std::memory_order_release);
+            return TransportBindStatus::PermissionError;
+        }
+        socketPath_ = paths.socketPath;
+        lockPath_ = paths.lockPath;
+    }
+
+    lockFd_ = ::open(paths.lockPath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lockFd_ < 0) {
+        bindStatus_.store(TransportBindStatus::PermissionError, std::memory_order_release);
+        return TransportBindStatus::PermissionError;
+    }
+
+    if (::flock(lockFd_, LOCK_EX | LOCK_NB) != 0) {
+        const int err = errno;
+        ::close(lockFd_);
+        lockFd_ = -1;
+        const auto status = (err == EWOULDBLOCK || err == EAGAIN)
+                                ? TransportBindStatus::GroupConflict
+                                : TransportBindStatus::PermissionError;
+        bindStatus_.store(status, std::memory_order_release);
+        return status;
+    }
+
+    // Lock is held: any existing socket file on disk is stale from a prior crashed server
+    ownsSocketAndLock_ = true;
+    (void)::unlink(paths.socketPath.c_str());
+
+    listenFd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listenFd_ < 0) {
+        cleanupSocketAndLock();
+        bindStatus_.store(TransportBindStatus::SocketError, std::memory_order_release);
+        return TransportBindStatus::SocketError;
+    }
+
+    setNoSigPipe(listenFd_);
+    if (!setNonBlockingAndCloexec(listenFd_)) {
+        cleanupSocketAndLock();
+        bindStatus_.store(TransportBindStatus::SocketError, std::memory_order_release);
+        return TransportBindStatus::SocketError;
+    }
+
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (paths.socketPath.size() + 1 > sizeof(addr.sun_path)) {
+        cleanupSocketAndLock();
+        bindStatus_.store(TransportBindStatus::PathTooLong, std::memory_order_release);
+        return TransportBindStatus::PathTooLong;
+    }
+    std::memcpy(addr.sun_path, paths.socketPath.c_str(), paths.socketPath.size() + 1);
+
+    if (::bind(listenFd_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        cleanupSocketAndLock();
+        bindStatus_.store(TransportBindStatus::SocketError, std::memory_order_release);
+        return TransportBindStatus::SocketError;
+    }
+
+    (void)::chmod(paths.socketPath.c_str(), 0600);
+
+    if (::listen(listenFd_, 64) != 0) {
+        cleanupSocketAndLock();
+        bindStatus_.store(TransportBindStatus::SocketError, std::memory_order_release);
+        return TransportBindStatus::SocketError;
+    }
+
+    stopRequested_.store(false, std::memory_order_release);
+    bindStatus_.store(TransportBindStatus::Ok, std::memory_order_release);
+    worker_ = std::thread(&UdsServer::runLoop, this);
+    return TransportBindStatus::Ok;
+}
+
+void UdsServer::stop() noexcept {
+    stopRequested_.store(true, std::memory_order_release);
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        for (auto& [id, conn] : clients_) {
+            (void)id;
+            if (conn.fd >= 0) {
+                ::close(conn.fd);
+                conn.fd = -1;
+            }
+        }
+        clients_.clear();
+        activeConnCount_.store(0, std::memory_order_release);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(outboundMutex_);
+        outboundQueue_.clear();
+    }
+
+    cleanupSocketAndLock();
+}
+
+void UdsServer::cleanupSocketAndLock() noexcept {
+    if (listenFd_ >= 0) {
+        ::close(listenFd_);
+        listenFd_ = -1;
+    }
+    if (ownsSocketAndLock_ && !socketPath_.empty()) {
+        (void)::unlink(socketPath_.c_str());
+    }
+    ownsSocketAndLock_ = false;
+    if (lockFd_ >= 0) {
+        (void)::flock(lockFd_, LOCK_UN);
+        ::close(lockFd_);
+        lockFd_ = -1;
+    }
+}
+
+bool UdsServer::sendToConnection(uint64_t connectionId,
+                                 protocol::MessageType type,
+                                 const void* payload,
+                                 uint32_t payloadBytes) {
+    if (stopRequested_.load(std::memory_order_acquire) || listenFd_ < 0 ||
+        payloadBytes > protocol::kMaxPacketPayloadBytes) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(outboundMutex_);
+    if (outboundQueue_.size() >= 1024) {
+        return false;
+    }
+    auto bytes = serializePacket(type, txSeq_++, payload, payloadBytes);
+    outboundQueue_.push_back(OutboundItem{connectionId, std::move(bytes)});
+    return true;
+}
+
+std::string UdsServer::resolvedSocketPath() const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return socketPath_;
+}
+
+TransportBindStatus UdsServer::lastBindStatus() const noexcept {
+    return bindStatus_.load(std::memory_order_acquire);
+}
+
+std::size_t UdsServer::activeConnectionCount() const noexcept {
+    return activeConnCount_.load(std::memory_order_acquire);
+}
+
+std::string UdsServer::diagnosticLog() const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return diagnostic_;
+}
+
+void UdsServer::drainOutboundQueueIntoClients() {
+    std::deque<OutboundItem> pending;
+    {
+        std::lock_guard<std::mutex> lock(outboundMutex_);
+        pending.swap(outboundQueue_);
+    }
+
+    for (auto& item : pending) {
+        auto it = clients_.find(item.connId);
+        if (it != clients_.end() && !it->second.closing) {
+            if (it->second.txQueue.size() < kMaxServerClientTxQueue) {
+                it->second.txQueue.push_back(std::move(item.bytes));
+            }
+        }
+    }
+}
+
+void UdsServer::runLoop() {
+    std::vector<pollfd> pollFds;
+    std::vector<uint64_t> pollConnIds;
+
+    while (!stopRequested_.load(std::memory_order_acquire)) {
+        drainOutboundQueueIntoClients();
+
+        pollFds.clear();
+        pollConnIds.clear();
+
+        pollFds.push_back(pollfd{listenFd_, POLLIN, 0});
+        pollConnIds.push_back(0);
+
+        for (const auto& [id, conn] : clients_) {
+            if (conn.fd < 0 || conn.closing) {
+                continue;
+            }
+            short events = POLLIN;
+            if (!conn.txQueue.empty()) {
+                events = static_cast<short>(events | POLLOUT);
+            }
+            pollFds.push_back(pollfd{conn.fd, events, 0});
+            pollConnIds.push_back(id);
+        }
+
+        const int ready = ::poll(pollFds.data(), static_cast<nfds_t>(pollFds.size()), kPollTimeoutMs);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+
+        if (stopRequested_.load(std::memory_order_acquire)) {
+            break;
+        }
+
+        if ((pollFds[0].revents & POLLIN) != 0) {
+            acceptPendingClients();
+        }
+
+        std::vector<uint64_t> closedIds;
+        for (std::size_t idx = 1; idx < pollFds.size(); ++idx) {
+            const uint64_t connId = pollConnIds[idx];
+            auto it = clients_.find(connId);
+            if (it == clients_.end()) {
+                continue;
+            }
+            const short rev = pollFds[idx].revents;
+            if ((rev & (POLLERR | POLLNVAL)) != 0) {
+                it->second.closing = true;
+            } else {
+                if ((rev & (POLLIN | POLLHUP)) != 0) {
+                    handleClientReadable(it->second);
+                }
+                if (!it->second.closing && (rev & POLLOUT) != 0) {
+                    handleClientWritable(it->second);
+                }
+            }
+
+            if (it->second.closing) {
+                closedIds.push_back(connId);
+            }
+        }
+
+        for (uint64_t id : closedIds) {
+            auto it = clients_.find(id);
+            if (it != clients_.end()) {
+                if (it->second.fd >= 0) {
+                    ::close(it->second.fd);
+                }
+                clients_.erase(it);
+                activeConnCount_.store(clients_.size(), std::memory_order_release);
+                if (onDisconnect_) {
+                    onDisconnect_(id);
+                }
+            }
+        }
+    }
+}
+
+void UdsServer::acceptPendingClients() {
+    for (;;) {
+        const int clientFd = ::accept(listenFd_, nullptr, nullptr);
+        if (clientFd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                break;
+            }
+            break;
+        }
+
+        setNoSigPipe(clientFd);
+        if (!setNonBlockingAndCloexec(clientFd) || !verifyPeerUid(clientFd)) {
+            ::close(clientFd);
+            continue;
+        }
+
+        ClientConn conn;
+        conn.id = nextConnId_++;
+        conn.fd = clientFd;
+        clients_.emplace(conn.id, std::move(conn));
+        activeConnCount_.store(clients_.size(), std::memory_order_release);
+    }
+}
+
+void UdsServer::handleClientReadable(ClientConn& conn) {
+    std::array<uint8_t, 4096> temp{};
+    for (;;) {
+        const ssize_t n = ::recv(conn.fd, temp.data(), temp.size(), 0);
+        if (n > 0) {
+            const std::size_t count = static_cast<std::size_t>(n);
+            if (conn.rxBuffer.size() + count > 65536u) {
+                conn.closing = true;
+                return;
+            }
+            conn.rxBuffer.insert(conn.rxBuffer.end(), temp.data(), temp.data() + count);
+
+            for (;;) {
+                RawPacket pkt;
+                const ParseResult pr = tryExtractPacket(conn.rxBuffer, pkt);
+                if (pr == ParseResult::NeedMoreData) {
+                    break;
+                }
+                if (pr == ParseResult::ProtocolError) {
+                    conn.closing = true;
+                    return;
+                }
+                if (onPacket_) {
+                    onPacket_(conn.id, pkt);
+                }
+            }
+        } else if (n == 0) {
+            conn.closing = true;
+            return;
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            conn.closing = true;
+            return;
+        }
+    }
+}
+
+void UdsServer::handleClientWritable(ClientConn& conn) {
+    while (!conn.txQueue.empty()) {
+        const auto& front = conn.txQueue.front();
+        const std::size_t remaining = front.size() - conn.txHeadOffset;
+        const ssize_t sent = sendNoSigPipe(conn.fd, front.data() + conn.txHeadOffset, remaining);
+        if (sent > 0) {
+            conn.txHeadOffset += static_cast<std::size_t>(sent);
+            if (conn.txHeadOffset >= front.size()) {
+                conn.txQueue.pop_front();
+                conn.txHeadOffset = 0;
+            }
+        } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return;
+        } else if (sent < 0 && errno == EINTR) {
+            continue;
+        } else {
+            conn.closing = true;
+            return;
+        }
+    }
+}
+
+// ============================================================================
+// UdsClient
+// ============================================================================
+
+UdsClient::~UdsClient() {
+    stop();
+}
+
+void UdsClient::setCallbacks(ClientPacketCallback onPacket, ClientStateCallback onStateChange) {
+    onPacket_ = std::move(onPacket);
+    onStateChange_ = std::move(onStateChange);
+}
+
+void UdsClient::setReconnectBackoffMs(int ms) noexcept {
+    reconnectBackoffMs_ = std::clamp(ms, 20, 10000);
+}
+
+void UdsClient::start(uint16_t sessionGroupId, const std::string& overrideDir) {
+    stop();
+
+    sessionGroupId_ = std::clamp<uint16_t>(sessionGroupId, 1, 4);
+    overrideDir_ = overrideDir;
+
+    const SocketPathResolution paths = resolveAndPrepareSocketPaths(sessionGroupId_, overrideDir_);
+    {
+        std::lock_guard<std::mutex> lock(txMutex_);
+        socketPath_ = paths.valid ? paths.socketPath : std::string{};
+        txQueue_.clear();
+        txHeadOffset_ = 0;
+    }
+
+    rxBuffer_.clear();
+    droppedTxPackets_.store(0, std::memory_order_relaxed);
+    stopRequested_.store(false, std::memory_order_release);
+    setState(ClientConnectionState::Disconnected);
+    worker_ = std::thread(&UdsClient::runLoop, this);
+}
+
+void UdsClient::stop() noexcept {
+    stopRequested_.store(true, std::memory_order_release);
+    txDrainedCv_.notify_all();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    closeFd();
+    {
+        std::lock_guard<std::mutex> lock(txMutex_);
+        txQueue_.clear();
+        txHeadOffset_ = 0;
+    }
+    txDrainedCv_.notify_all();
+    rxBuffer_.clear();
+    setState(ClientConnectionState::Disconnected);
+}
+
+bool UdsClient::sendPacket(protocol::MessageType type,
+                           const void* payload,
+                           uint32_t payloadBytes) {
+    if (stopRequested_.load(std::memory_order_acquire) ||
+        payloadBytes > protocol::kMaxPacketPayloadBytes) {
+        return false;
+    }
+
+    if (state_.load(std::memory_order_acquire) != ClientConnectionState::Connected) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(txMutex_);
+    if (txQueue_.size() >= kMaxClientTxQueue) {
+        droppedTxPackets_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    txQueue_.push_back(serializePacket(type, txSeq_++, payload, payloadBytes));
+    return true;
+}
+
+bool UdsClient::waitUntilTxDrained(int timeoutMs) noexcept {
+    std::unique_lock<std::mutex> lock(txMutex_);
+    return txDrainedCv_.wait_for(
+        lock,
+        std::chrono::milliseconds(std::max(timeoutMs, 0)),
+        [this] {
+            return txQueue_.empty() ||
+                   stopRequested_.load(std::memory_order_acquire) ||
+                   state_.load(std::memory_order_acquire) != ClientConnectionState::Connected;
+        });
+}
+
+ClientConnectionState UdsClient::connectionState() const noexcept {
+    return state_.load(std::memory_order_acquire);
+}
+
+std::string UdsClient::resolvedSocketPath() const {
+    std::lock_guard<std::mutex> lock(txMutex_);
+    return socketPath_;
+}
+
+uint64_t UdsClient::droppedTxPackets() const noexcept {
+    return droppedTxPackets_.load(std::memory_order_relaxed);
+}
+
+void UdsClient::setState(ClientConnectionState next) {
+    const ClientConnectionState prev = state_.exchange(next, std::memory_order_acq_rel);
+    if (prev != next) {
+        txDrainedCv_.notify_all();
+        if (onStateChange_) {
+            onStateChange_(next);
+        }
+    }
+}
+
+void UdsClient::closeFd() noexcept {
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+}
+
+bool UdsClient::tryConnectOnce() {
+    const SocketPathResolution paths = resolveAndPrepareSocketPaths(sessionGroupId_, overrideDir_);
+    if (!paths.valid) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(txMutex_);
+        socketPath_ = paths.socketPath;
+    }
+
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+
+    setNoSigPipe(fd);
+    if (!setNonBlockingAndCloexec(fd)) {
+        ::close(fd);
+        return false;
+    }
+
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (paths.socketPath.size() + 1 > sizeof(addr.sun_path)) {
+        ::close(fd);
+        return false;
+    }
+    std::memcpy(addr.sun_path, paths.socketPath.c_str(), paths.socketPath.size() + 1);
+
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
+        fd_ = fd;
+        return true;
+    }
+
+    if (errno == EINPROGRESS) {
+        pollfd pfd{fd, POLLOUT, 0};
+        const int r = ::poll(&pfd, 1, 50);
+        if (r > 0) {
+            int soErr = 0;
+            socklen_t len = sizeof(soErr);
+            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0) {
+                fd_ = fd;
+                return true;
+            }
+        }
+    }
+
+    ::close(fd);
+    return false;
+}
+
+bool UdsClient::flushTx() {
+    bool drained = false;
+    {
+        std::lock_guard<std::mutex> lock(txMutex_);
+        while (!txQueue_.empty()) {
+            const auto& front = txQueue_.front();
+            const std::size_t remaining = front.size() - txHeadOffset_;
+            const ssize_t sent = sendNoSigPipe(fd_, front.data() + txHeadOffset_, remaining);
+            if (sent > 0) {
+                txHeadOffset_ += static_cast<std::size_t>(sent);
+                if (txHeadOffset_ >= front.size()) {
+                    txQueue_.pop_front();
+                    txHeadOffset_ = 0;
+                }
+            } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                return true;
+            } else if (sent < 0 && errno == EINTR) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        drained = txQueue_.empty();
+    }
+    if (drained) {
+        txDrainedCv_.notify_all();
+    }
+    return true;
+}
+
+bool UdsClient::readRx() {
+    std::array<uint8_t, 2048> temp{};
+    for (;;) {
+        const ssize_t n = ::recv(fd_, temp.data(), temp.size(), 0);
+        if (n > 0) {
+            const std::size_t count = static_cast<std::size_t>(n);
+            if (rxBuffer_.size() + count > 65536u) {
+                return false;
+            }
+            rxBuffer_.insert(rxBuffer_.end(), temp.data(), temp.data() + count);
+
+            for (;;) {
+                RawPacket pkt;
+                const ParseResult pr = tryExtractPacket(rxBuffer_, pkt);
+                if (pr == ParseResult::NeedMoreData) {
+                    break;
+                }
+                if (pr == ParseResult::ProtocolError) {
+                    return false;
+                }
+                if (onPacket_) {
+                    onPacket_(pkt);
+                }
+            }
+        } else if (n == 0) {
+            return false;
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return true;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+    }
+}
+
+void UdsClient::runLoop() {
+    bool everConnected = false;
+
+    while (!stopRequested_.load(std::memory_order_acquire)) {
+        if (fd_ < 0) {
+            setState(everConnected ? ClientConnectionState::Reconnecting
+                                   : ClientConnectionState::Connecting);
+            if (tryConnectOnce()) {
+                everConnected = true;
+                rxBuffer_.clear();
+                {
+                    std::lock_guard<std::mutex> lock(txMutex_);
+                    txQueue_.clear();
+                    txHeadOffset_ = 0;
+                }
+                setState(ClientConnectionState::Connected);
+                continue;
+            }
+
+            // Sleep in bounded slices so cooperative stop() exits quickly
+            int remainingMs = reconnectBackoffMs_;
+            while (remainingMs > 0 && !stopRequested_.load(std::memory_order_acquire)) {
+                const int slice = std::min(remainingMs, kPollTimeoutMs);
+                std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+                remainingMs -= slice;
+            }
+            continue;
+        }
+
+        short events = POLLIN;
+        {
+            std::lock_guard<std::mutex> lock(txMutex_);
+            if (!txQueue_.empty()) {
+                events = static_cast<short>(events | POLLOUT);
+            }
+        }
+
+        pollfd pfd{fd_, events, 0};
+        const int ready = ::poll(&pfd, 1, kPollTimeoutMs);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            closeFd();
+            setState(ClientConnectionState::Reconnecting);
+            continue;
+        }
+
+        if (stopRequested_.load(std::memory_order_acquire)) {
+            break;
+        }
+
+        bool ok = true;
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+            ok = false;
+        } else {
+            if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
+                ok = readRx();
+            }
+            if (ok && (pfd.revents & POLLOUT) != 0) {
+                ok = flushTx();
+            }
+        }
+
+        if (!ok) {
+            closeFd();
+            setState(ClientConnectionState::Reconnecting);
+        }
+    }
+}
+
+} // namespace md
