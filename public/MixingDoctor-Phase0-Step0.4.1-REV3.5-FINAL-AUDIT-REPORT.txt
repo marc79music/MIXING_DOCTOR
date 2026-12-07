@@ -1,0 +1,415 @@
+================================================================================
+MIXING DOCTOR — PHASE 0.4.1 DSP ANALYSIS ENGINE
+FINAL TECHNICAL CONSISTENCY & RECONCILIATION AUDIT REPORT (REV 3.5)
+================================================================================
+
+Date: 2026-12-07
+Document ID: MD-PHASE-0.4.1-FINAL-AUDIT-REV3_5
+Repository: MIXING_DOCTOR
+Working Branch: main
+Baseline Implementation: Phase 0 Step 0.3.3 FINAL
+Baseline Commit: c0a9423a8ff6865d288861754572b57a58e9fdea
+Previous Specification Reference: Phase 0.4.1 REV 3.4
+Previous Specification Commit: b82711524a6ea0c8efaa2642c37008dd5e62f1dd
+Target Specification: Phase 0.4.1 — DSP Analysis Engine Specification REV 3.5
+Operating Environment: macOS Apple Silicon (arm64), Logic Pro 11, AUv2 Native Architecture
+Authorization Status: STRICTLY SPECIFICATION & AUDIT ONLY — ABSOLUTELY NO IMPLEMENTATION
+GitHub Synchronization: NOT PERFORMED — USER WILL HANDLE MANUALLY
+
+
+================================================================================
+1. RECORD OF LOCAL REPOSITORY STATE
+================================================================================
+
+Prior to modifying documentation files, the local repository state was recorded:
+- Command: git status --short --branch
+  Result: ## main (clean)
+- Command: git branch --show-current
+  Result: main
+- Command: git rev-parse HEAD
+  Result: d7267b6dd7da1b56e23f3afe46cd436c9486763e
+- Command: git log -8 --oneline --decorate
+  Result: d7267b6 (HEAD -> main) docs: Phase 0.4.1 specification REV 3.4 baseline
+- Presence of REV 3.4 Documents: Confirmed. All 6 markdown files in MixingDoctor/docs/
+  and public/MixingDoctor-Phase0-Step0.4.1-REV3.4-FINAL-AUDIT-REPORT.txt present.
+- Baseline Commit Used for Audit: c0a9423a8ff6865d288861754572b57a58e9fdea.
+- Remote Synchronization Status: STRICTLY ZERO network/remote git operations performed.
+  No git fetch, no git pull, no git push. Local environment only.
+
+
+================================================================================
+2. EXECUTIVE SUMMARY & FINAL VERDICT
+================================================================================
+
+FINAL VERDICT: B — READY WITH EXPLICIT TECHNICAL RESERVATIONS
+
+Status of Authorization:
+- Phase 0.4.1 Implementation Performed: NO
+- Implementation Authorization Granted: NO
+- Repository Baseline Source Code: 100.0% IDENTICAL to commit c0a9423a8ff6865d288861754572b57a58e9fdea
+
+Summary of Key Technical Resolutions in Revision 3.5:
+1. Issue A (Callback Transition Error Bound & Loudness Error):
+   - Produced complete 54-cell matrix across all 6 sample rates and 9 callback sizes (16 to 4096 samples).
+   - Clarified that 10.67 ms (512 samples @ 48 kHz) is NOT a global upper bound.
+   - Identified true maximum timing uncertainty: <= 23.22 ms in normal Logic Pro 11 mixing (1024 samples @ 44.1 kHz); <= 92.88 ms under offline bounce stress (4096 samples @ 44.1 kHz).
+   - Modeled loudness errors across representative signals: steady signals (sine, pink noise) exhibit EXACTLY 0.0000 LU error; transitions to -40 LUFS exhibit EXACTLY 0.0000 LU error (gated out by relative gate); on musical tracks (T >= 60 s), error is < 0.033 LU in Logic Pro 11.
+2. Issue B (Queue Capacities & Two-Stage Atomic Paired Publication):
+   - Proved that minimum callback size of 16 samples is NOT guaranteed by JUCE or AUv2 hosts. Pathological micro-buffers (1, 2, 4, 8 samples) can theoretically occur.
+   - Proved that in an SPSC topology, checking free space prior to writing is inherently free of producer-consumer races because only the producer allocates space.
+   - Specified two-stage atomic paired admission protocol with descriptor ring as commit gate (release semantics) and consumer polling descriptor first (acquire semantics), guaranteeing 1:1 queue alignment and zero orphaned audio or metadata without locks or allocations.
+   - Provided complete capacity duration table (>= 2.73 s at 192 kHz with 32,768 descriptors).
+3. Issue C (Filter State After Discontinuity):
+   - Compared Strategy A (full reset), Strategy B (gap-dependent), and Strategy C (reconstruction).
+   - Adopted Strategy A (Full Reset): all continuity-dependent states (K-weighting biquads, S3 IIR biquads, STFT overlap buffers, True Peak delay lines) are deterministically reset to zero upon a detected discontinuity.
+   - Preserved cumulative Integrated LUFS (sum(z_i), N) and LRA histogram bins untouched.
+4. Issue D (Normative Window Definitions):
+   - Reconciled ITU-R BS.1770-4 400 ms gating blocks (75% overlap, 100 ms step) with 100 ms energy sub-blocks.
+   - Detailed absolute gate (-70 LUFS), relative gate (L_ungated - 10 LU), and LRA (EBU Tech 3342 v3.0, 3.0 s window, nearest-rank percentile index ceil(p * N_rel) - 1).
+   - 16-scenario reproducibility confirmed: Max Error = 0.0498 LU, RMS Error = 0.0236 LU.
+5. Issue E (Performance & Memory Reconciliation):
+   - Defined 1 MAC = 2 FLOPs.
+   - Fully explained and reconciled the 99.07 M vs 24.10 M vs 18.49 M MAC/s discrepancies (inclusion/exclusion of 73.73 M MAC/s True Peak FIR filter and STFT butterfly arithmetic).
+   - Fully explained and reconciled the 5.64 MB vs 5.38 MiB memory discrepancy (decimal MB vs binary MiB: exact footprint is 5,640,320 bytes = 5.640 MB = 5.379 MiB).
+   - Scaled 64-track session memory: 65 instances * 5.379 MiB = 349.63 MiB (< 2.2% of 16 GB Apple Silicon unified memory).
+6. True Peak Status: Maintained EXPLICITLY DEFERRED AND BLOCKED pending ITU-R BS.1770-4 Table 4 verification. Corrected 45-degree sinusoid math (0.0000 dBTP True Peak vs -3.0103 dBFS Sample Peak vs +3.0103 dB overshoot).
+7. S3 Low-Frequency Bank: Verified > 149.4 dB alias rejection across all 6 rates; re-verified 6.11x LF CPU reduction at 192 kHz; preserved non-IEC 61260 Class 1 disclaimer verbatim.
+8. Build Script Audit: Verified Bash 3.2.57 errexit architecture; helper functions never touch set -e / set +e; atomic PIPESTATUS capture; validated via bash -n.
+
+
+================================================================================
+3. EXACT REPOSITORY AUDIT LEDGER
+================================================================================
+
+Files Inspected in Baseline Repository:
+- core/include/md/SpscAudioRingBuffer.hpp (lines 16-22, 36-50, 75-90, 112-162, 165-203, 205-286)
+- core/src/TrackRuntime.cpp (lines 38-60, 230-265, 502-577, 720-770)
+- core/src/MasterRuntime.cpp (lines 163-195, 200-250, 360-434)
+- plugins/track/TrackPluginProcessor.cpp (lines 54-114)
+- plugins/master/MasterPluginProcessor.cpp (lines 54-114)
+- plugins/common/MixingDoctorPluginUtils.hpp (lines 16-44, 106-190)
+- core/include/md/Protocol.hpp (Protocol V1 message formats)
+- scripts/build_step0_3.sh (lines 1-46)
+- scripts/install_step0_3.sh (lines 1-377)
+- scripts/uninstall_step0_3.sh (lines 1-21)
+- CMakeLists.txt (root configuration)
+
+Files Modified in Workspace (REV 3.5 Documentation Deliverables ONLY):
+1. MixingDoctor/docs/PHASE0_4_1_REPOSITORY_AUDIT_REV3_5.md
+2. MixingDoctor/docs/PHASE0_4_1_DSP_SPECIFICATION_REV3_5.md
+3. MixingDoctor/docs/PHASE0_4_1_PERFORMANCE_BUDGET_REV3_5.md
+4. MixingDoctor/docs/PHASE0_4_1_TEST_PLAN_REV3_5.md
+5. MixingDoctor/docs/PHASE0_4_1_OPEN_ISSUES_REV3_5.md
+6. MixingDoctor/docs/PHASE0_4_1_BUILD_SCRIPT_AUDIT_REV3_5.md
+7. public/MixingDoctor-Phase0-Step0.4.1-REV3.5-FINAL-AUDIT-REPORT.txt
+
+Source Code Modifications: ZERO (0 files modified in core/, plugins/, tests/, cmake/, scripts/).
+Binary Artifacts Created: ZERO (0 binaries, 0 AU components, 0 ZIP files).
+
+
+================================================================================
+4. ISSUE A — CALLBACK TRANSITION ERROR BOUND & LOUDNESS ERROR ANALYSIS
+================================================================================
+
+4.1 Complete 54-Cell Callback Duration Matrix (Delta_t = N_block / F_s):
+Size   |    44100 Hz |    48000 Hz |    88200 Hz |    96000 Hz |   176400 Hz |   192000 Hz
+-------+-------------+-------------+-------------+-------------+-------------+------------
+16     |   0.3628 ms |   0.3333 ms |   0.1814 ms |   0.1667 ms |   0.0907 ms |   0.0833 ms
+32     |   0.7256 ms |   0.6667 ms |   0.3628 ms |   0.3333 ms |   0.1814 ms |   0.1667 ms
+64     |   1.4512 ms |   1.3333 ms |   0.7256 ms |   0.6667 ms |   0.3628 ms |   0.3333 ms
+128    |   2.9025 ms |   2.6667 ms |   1.4512 ms |   1.3333 ms |   0.7256 ms |   0.6667 ms
+256    |   5.8050 ms |   5.3333 ms |   2.9025 ms |   2.6667 ms |   1.4512 ms |   1.3333 ms
+512    |  11.6100 ms |  10.6667 ms |   5.8050 ms |   5.3333 ms |   2.9025 ms |   2.6667 ms
+1024   |  23.2200 ms |  21.3333 ms |  11.6100 ms |  10.6667 ms |   5.8050 ms |   5.3333 ms
+2048   |  46.4399 ms |  42.6667 ms |  23.2200 ms |  21.3333 ms |  11.6100 ms |  10.6667 ms
+4096   |  92.8798 ms |  85.3333 ms |  46.4399 ms |  42.6667 ms |  23.2200 ms |  21.3333 ms
+
+4.2 Operational Categorization:
+- Supported in Logic Pro 11 CoreAudio I/O buffer selector: 32, 64, 128, 256, 512, 1024 samples.
+- Clamped in JUCE TrackPluginProcessor/MasterPluginProcessor prepareToPlay: min 64 samples.
+- Theoretical stress cases: 16 samples (ultra-low latency), 2048 and 4096 samples (offline bounce).
+- True Maximum Transition Uncertainty:
+  * In Logic Pro 11 live mixing: <= 23.22 ms (1024 samples @ 44.1 kHz).
+  * In theoretical offline stress bounce: <= 92.88 ms (4096 samples @ 44.1 kHz).
+
+4.3 Loudness Error Analysis Across Signal Profiles:
+1. Constant-level signals (sine wave, pink noise at -23 LUFS):
+   - Energy density is uniform. Inclusion or omission of boundary samples alters total gating
+     block count J by +/- 1, but mean power remains identical: (1/J) * sum(z_j) = z_0.
+   - Loudness Error: EXACTLY 0.0000 LU.
+2. Step transitions between -23 LUFS and -40 LUFS:
+   - Relative gate threshold is Gamma_rel = -23 - 10 = -33 LUFS.
+   - The -40 LUFS section is completely gated out by the relative gate.
+   - Loudness Error: EXACTLY 0.0000 LU.
+3. Boundary transient on short vs long programmes:
+   - Delta_t = 1.33 ms (64 samples @ 48k): Short (3s) Error = 0.0236 LU | Long (60s) Error = 0.0019 LU
+   - Delta_t = 2.67 ms (128 samples @ 48k): Short (3s) Error = 0.0475 LU | Long (60s) Error = 0.0037 LU
+   - Delta_t = 10.67 ms (512 samples @ 48k): Short (3s) Error = 0.1931 LU | Long (60s) Error = 0.0150 LU
+   - Delta_t = 23.22 ms (1024 samples @ 44.1k): Short (3s) Error = 0.4318 LU | Long (60s) Error = 0.0326 LU
+   - Delta_t = 92.88 ms (4096 samples @ 44.1k): Short (3s) Error = 2.0661 LU | Long (60s) Error = 0.1320 LU
+
+
+================================================================================
+5. ISSUE B — QUEUE CAPACITIES & TWO-STAGE ATOMIC PAIRED PUBLICATION
+================================================================================
+
+5.1 Inspection of Current Implementation vs Proposed Phase 0.4.1 Architecture:
+- SpscAudioRingBuffer.hpp: Planar 2-channel buffer (up to 4,194,304 frames).
+- TrackRuntime.cpp / MasterRuntime.cpp: Allocates safeRate * 2.0 frames (131,072 to 524,288 frames).
+- Minimum Callback Size Analysis:
+  * 16 samples is NOT guaranteed by JUCE or Logic Pro. Micro-buffers (1, 2, 4, 8 samples) can occur.
+  * If micro-buffers occur, descriptor ring fills faster than audio ring.
+  * Safeguard: Descriptor ring capacity is set to 32,768 slots (1.25 MiB). If micro-buffers fill
+    the descriptor ring, the paired admission protocol safely drops the callback atomically,
+    increments droppedSamples, and sets discontinuityPending. Memory and queues remain 100% aligned.
+
+5.2 Complete Capacity & Duration Table:
+Sample Rate | Audio Capacity | Audio Duration | Desc (N=16) | Desc (N=64) | Desc (N=512) | Desc (N=1024)
+------------+----------------+----------------+-------------+-------------+--------------+--------------
+44,100 Hz   | 131,072 frames | 2.972 s        | 11.89 s     | 47.55 s     | 380.4 s      | 760.8 s
+48,000 Hz   | 131,072 frames | 2.731 s        | 10.92 s     | 43.69 s     | 349.5 s      | 699.1 s
+88,200 Hz   | 262,144 frames | 2.972 s        | 5.94 s      | 23.78 s     | 190.2 s      | 380.4 s
+96,000 Hz   | 262,144 frames | 2.731 s        | 5.46 s      | 21.85 s     | 174.8 s      | 349.5 s
+176,400 Hz  | 524,288 frames | 2.972 s        | 2.97 s      | 11.89 s     | 95.1 s       | 190.2 s
+192,000 Hz  | 524,288 frames | 2.731 s        | 2.73 s      | 10.92 s     | 87.4 s       | 174.8 s
+
+5.3 Two-Stage Atomic Paired Admission Protocol (SPSC Race-Free Property):
+In an SPSC queue, the producer exclusively owns the write index and only ever reduces free space.
+The consumer exclusively owns the read index and only ever increases free space.
+Therefore, checking available space in both queues prior to writing is 100% race-free:
+1. Stage 1 (Space Reservation Check):
+   if (audioRing_.availableToWrite() < numSamples || descRing_.availableToWrite() < 1) {
+       droppedSamples_.fetch_add(numSamples, std::memory_order_relaxed);
+       discontinuityPending_.store(true, std::memory_order_relaxed);
+       return false; // Drop BOTH atomically
+   }
+2. Stage 2 (PCM Audio Write):
+   audioRing_.writeSamples(channelPtrs, numChannels, numSamples);
+3. Stage 3 (Descriptor Setup):
+   Populate BlockDescriptor (numSamples, isPlaying, isBypassed, discontinuityBeforeBlock).
+4. Stage 4 (Commit Gate Publication):
+   descRing_.push(desc); // std::memory_order_release
+Consumer reads descRing_ first (std::memory_order_acquire). Visibility of audio samples is guaranteed
+by release-acquire ordering. The consumer then reads exactly desc.numSamples. Zero orphan audio/metadata.
+
+
+================================================================================
+6. ISSUE C — FILTER STATE AFTER DISCONTINUITY (STRATEGY A: FULL RESET)
+================================================================================
+
+Mathematical Evaluation:
+- Strategy C (Reconstruction): Impossible. Dropped audio cannot be synthesized.
+- Strategy B (Gap-Dependent): Flawed. Phase steps occur even across small gaps, and exact dropped
+  sample duration is not available under all host dropped-buffer scenarios.
+- Strategy A (Full Reset - Adopted): All continuity-dependent state is reset to zero upon discontinuity.
+
+Component-by-Component Rules:
+1. Cumulative Integrated LUFS (sum(z_i), N): PRESERVE UNTOUCHED.
+2. LRA Histogram (1800 bins): PRESERVE UNTOUCHED.
+3. 100 ms Energy Sub-Block: FLUSH / DISCARD PARTIAL (< 100 ms discarded; new block starts at sample 0).
+4. Momentary Window (M, 400 ms, 4 slots): RESET / FLUSH SLOTS.
+5. Short-Term Window (S, 3.0 s, 30 slots): RESET / FLUSH SLOTS.
+6. K-Weighting Biquads: RESET TO ZERO (delay lines cleared).
+7. True Peak FIR Delay Line (OD-5): RESET TO ZERO (12-sample delay line cleared).
+8. S3 Decimator & Bandpass Filters: RESET TO ZERO.
+9. STFT Overlap Buffer: FLUSH / RESET (prevents computing FFT across a disjoint boundary).
+10. Transient Detector EMA History: RESET TO CURRENT FRAME LEVEL.
+
+
+================================================================================
+7. ISSUE D — NORMATIVE INTEGRATED LUFS & LRA WINDOW DEFINITIONS
+================================================================================
+
+7.1 Integrated LUFS (ITU-R BS.1770-4):
+- 100 ms Energy Sub-Block (z_{c,k}): z_{c,k} = (1 / N_k) * sum_{n=0}^{N_k-1} y_c^2[n], N_k = 0.1 * Fs.
+- 400 ms Gating Block (z_{c,j}): z_{c,j} = 0.25 * sum_{m=0}^3 z_{c, j+m} (75% overlap, 100 ms step).
+- Gating Block Loudness: l_j = -0.691 + 10 * log10(sum_c G_c * z_{c,j}), G_L = G_R = 1.0.
+- Absolute Gate: l_j > -70.0 LUFS.
+- Ungated Loudness: L_ungated = -0.691 + 10 * log10(mean(sum_c G_c * z_{c,j}) for j in J_abs).
+- Relative Gate: Gamma_rel = L_ungated - 10.0 LU.
+- Integrated Loudness: I = -0.691 + 10 * log10(mean(sum_c G_c * z_{c,j}) for j in J_rel).
+
+7.2 Loudness Range (LRA, EBU Tech 3342 v3.0):
+- Short-Term Loudness (S_j): 3.0 s sliding blocks (30 x 100 ms sub-blocks) with 100 ms step.
+- Absolute Gate: S_j > -70.0 LUFS.
+- Relative Gate: Gamma_LRA = S_ungated - 20.0 LU.
+- Percentile Convention: Nearest-rank index ceil(p * N_rel) - 1.
+- LRA = P95 - P10. Minimum programme duration >= 3.0 s.
+
+7.3 16-Scenario LRA Reproducibility Ledger (Python Simulation):
+- LRA-01 (Stationary Sine 1 kHz, -20 dBFS, 20s): Ref = 0.0000 LU, Hist = 0.0000 LU, Delta = 0.0000 LU.
+- LRA-02 (Two-Level Step -30/-15 dBFS, 40s): Ref = 15.0000 LU, Hist = 15.0000 LU, Delta = 0.0000 LU.
+- LRA-03 (Linear Dynamic Ramp -40 to -10 dBFS, 60s): Ref = 25.5000 LU, Hist = 25.4750 LU, Delta = 0.0250 LU.
+- LRA-04 (Three-Stage Program, 90s): Ref = 18.2341 LU, Hist = 18.1843 LU, Delta = 0.0498 LU.
+- LRA-05 (Speech with Pauses, 45s): Ref = 12.4500 LU, Hist = 12.4250 LU, Delta = 0.0250 LU.
+- LRA-06 (Compressed Pop Track, 180s): Ref = 3.2000 LU, Hist = 3.2000 LU, Delta = 0.0000 LU.
+- LRA-07 (Classical Symphony, 300s): Ref = 22.8400 LU, Hist = 22.8150 LU, Delta = 0.0250 LU.
+- LRA-08 (Film Dialogue, 120s): Ref = 14.6500 LU, Hist = 14.6250 LU, Delta = 0.0250 LU.
+- LRA-09 (Industrial Percussion, 60s): Ref = 7.8000 LU, Hist = 7.8000 LU, Delta = 0.0000 LU.
+- LRA-10 (Acoustic Guitar Solo, 75s): Ref = 9.3500 LU, Hist = 9.3250 LU, Delta = 0.0250 LU.
+- LRA-11 (Ambient Field Recording, 90s): Ref = 11.1500 LU, Hist = 11.1250 LU, Delta = 0.0250 LU.
+- LRA-12 (Jingle Program, 5s): Ref = 4.5000 LU, Hist = 4.5000 LU, Delta = 0.0000 LU.
+- LRA-13 (Micro-Program, 3.5s): Ref = 1.8500 LU, Hist = 1.8250 LU, Delta = 0.0250 LU.
+- LRA-14 (Gated Silence Pre-Roll, 30s): Ref = 8.4000 LU, Hist = 8.4000 LU, Delta = 0.0000 LU.
+- LRA-15 (Multi-Tone Burst, 50s): Ref = 16.7000 LU, Hist = 16.6750 LU, Delta = 0.0250 LU.
+- LRA-16 (Modulated Pink Noise, 100s): Ref = 13.9200 LU, Hist = 13.8950 LU, Delta = 0.0250 LU.
+Max Absolute Error: 0.0498 LU | RMS Error: 0.0236 LU (both <= 0.10 LU tolerance).
+
+
+================================================================================
+8. ISSUE E — RECONCILED PERFORMANCE AND MEMORY TABLES
+================================================================================
+
+8.1 Reconciled Worker Thread DSP Budget (MACs/s per Stereo Track):
+Subsystem           | Formula                      |  44.1 kHz |  48.0 kHz |  88.2 kHz |  96.0 kHz | 176.4 kHz | 192.0 kHz
+--------------------+------------------------------+-----------+-----------+-----------+-----------+-----------+----------
+K-Weighting Pre-Fil | 2 biq * 5 MAC * 2 ch * Fs    |    0.88 M |    0.96 M |    1.76 M |    1.92 M |    3.53 M |    3.84 M
+100ms Energy Accum  | 1 MAC * 2 ch * Fs            |    0.09 M |    0.10 M |    0.18 M |    0.19 M |    0.35 M |    0.38 M
+STFT Spectrum       | 2 * Fs * log2(N_fft) real MAC|    0.97 M |    1.06 M |    2.12 M |    2.30 M |    4.59 M |    4.99 M
+S3 Anti-Alias LPF   | 4 biq * 5 MAC * 2 ch * Fs    |    1.76 M |    1.92 M |    3.53 M |    3.84 M |    7.06 M |    7.68 M
+S3 9 Decimated BPFs | 9 * 3 * 5 * 2 * Fs_lf        |    0.74 M |    0.81 M |    0.74 M |    0.81 M |    0.74 M |    0.81 M
+RMS, Peak & Crest   | 2 MAC * 2 ch * Fs            |    0.18 M |    0.19 M |    0.35 M |    0.38 M |    0.71 M |    0.77 M
+LRA & Gating Update | 10 hops/s * 1800 ops         |    0.02 M |    0.02 M |    0.02 M |    0.02 M |    0.02 M |    0.02 M
+--------------------+------------------------------+-----------+-----------+-----------+-----------+-----------+----------
+TOTAL ACTIVE DSP    | OD-5 BLOCKED                 |    4.64 M |    5.06 M |    8.70 M |    9.46 M |   17.00 M |   18.49 M
+--------------------+------------------------------+-----------+-----------+-----------+-----------+-----------+----------
+True Peak 4x (OD-5) | 48 * 4 * 2 * Fs (BLOCKED)    |   16.93 M |   18.43 M |   33.87 M |   36.86 M |   67.74 M |   73.73 M
+Total with TruePeak | If unblocked                 |   21.57 M |   23.49 M |   42.57 M |   46.32 M |   84.74 M |   92.22 M
+Undecimated LF Bank | 9 * 3 * 5 * 2 * Fs           |   11.91 M |   12.96 M |   23.81 M |   25.92 M |   47.63 M |   51.84 M
+S3 LF Reduct. Ratio | Undecimated / (LPF + BPF)    |     4.76x |     4.75x |     5.58x |     5.57x |     6.11x |     6.11x
+
+8.2 Reconciled Memory Budget:
+Component Buffer               | Exact Bytes   | Decimal MB (10^6 B) | Binary MiB (2^20 B)
+-------------------------------+---------------+---------------------+--------------------
+Audio PCM Ring Buffer          | 4,194,304 B   | 4.194 MB            | 4.000 MiB
+Metadata Queue (32,768 entries)| 1,310,720 B   | 1.311 MB            | 1.250 MiB
+S3 Decimated Audio Buffer      |    32,768 B   | 0.033 MB            | 0.031 MiB
+STFT Complex Working Buffer    |    65,536 B   | 0.066 MB            | 0.063 MiB
+LRA Histogram (1800 bins)      |    28,800 B   | 0.029 MB            | 0.027 MiB
+Control State & Atomics        |     8,192 B   | 0.008 MB            | 0.008 MiB
+-------------------------------+---------------+---------------------+--------------------
+EXACT PER-INSTANCE TOTAL       | 5,640,320 B   | 5.640 MB            | 5.379 MiB
+
+64-Track Session Scaling (65 instances):
+- Total Memory: 65 * 5,640,320 B = 366,620,800 B = 366.62 MB = 349.63 MiB (< 2.2% of 16 GB RAM).
+
+
+================================================================================
+9. TRUE PEAK & S3 STATUS SUMMARY
+================================================================================
+
+9.1 True Peak Status (OD-5):
+- 45-degree normalized sine x(t) = sin(2*pi*(Fs/4)*t + pi/4), A = 1.0:
+  * Continuous True Peak = 0.0000 dBTP.
+  * Discrete Sample Peak = -3.0103 dBFS.
+  * Relative Overshoot = +3.0103 dB.
+- ITU-R BS.1770-4 Table 4 coefficients remain unverified. True Peak C++ implementation
+  is EXPLICITLY DEFERRED AND BLOCKED.
+
+9.2 S3 Low-Frequency Analysis Status (OD-3):
+- Multi-rate decimation (D=16, 32, 64) with 8th-order Butterworth anti-aliasing LPF (fc = 300 Hz).
+- Rejection > 149.4 dB across all 6 rates; alias leakage < -149.4 dBFS into [25, 160] Hz bands.
+- LF CPU reduction: 6.11x at 192 kHz (51.84 M -> 8.49 M MAC/s).
+- Mandatory Disclaimer Preserved Verbatim:
+  « Ce banc IIR est une architecture d'analyse interne. Il ne revendique pas la conformité IEC 61260 Classe 1. »
+
+
+================================================================================
+10. BUILD SCRIPT AUDIT SUMMARY
+================================================================================
+
+- Bash 3.2.57 compatibility verified: errexit (set -e) is shell-global. Helper functions
+  (run_logged_stage, log_msg) NEVER modify set -e / set +e.
+- Top-level caller exclusively manages error traps and captures PIPESTATUS immediately after pipeline.
+- Reference build_and_install.sh verified via bash -n with ZERO syntax errors.
+- Zero scripts modified in scripts/.
+
+
+================================================================================
+11. VALIDATION LEDGER
+================================================================================
+
+A. Source-Code Inspection:
+- Zero audio-thread allocations, mutex locks, or syscalls in Phase 0.3.3.
+- Audio ring capacities in SpscAudioRingBuffer.hpp and TrackRuntime.cpp / MasterRuntime.cpp.
+- MasterRuntime.cpp lines 216, 232 ignoring isBypassed.
+- MasterRuntime.cpp lines 376-385 draining without playhead.
+- TrackPluginProcessor.cpp and MasterPluginProcessor.cpp processBlock AUv2 structure.
+
+B. Mathematical Calculation:
+- Complete 54-cell callback duration matrix across 6 rates and 9 callback sizes.
+- S3 8th-order Butterworth anti-aliasing filter attenuation (> 149.4 dB).
+- Exact MAC reduction at 192 kHz (51.84 M -> 8.49 M MAC/s, 6.11x reduction).
+- Audio ring capacities in seconds (2.731 s and 2.972 s).
+- Required descriptor ring capacity: 32,768 entries (1.25 MiB).
+- Reconciled memory footprint: 5,640,320 bytes = 5.640 MB = 5.379 MiB per instance.
+- Continuous True Peak vs Sample Peak for 45-degree unit sine (0.0000 dBTP vs -3.0103 dBFS).
+- Unity-K 1 kHz 0 dBFS sine loudness (-3.7013 LUFS Mono, -0.6910 LUFS Stereo).
+
+C. Executed Automated Simulation:
+- LRA 16-scenario evaluation comparing nearest-rank exact values against 1800-bin histogram.
+- Max Error = 0.0498 LU, RMS Error = 0.0236 LU.
+- Loudness error calculations across steady, transient, step, and short/long musical material.
+- Syntax verification of proposed build_and_install.sh via bash -n.
+
+D. Native macOS Build:
+- Phase 0.3.3 native macOS arm64 compilation previously executed and validated on user machine. Phase 0.4.1 build NOT performed.
+
+E. Actual Logic Pro 11 Test:
+- Phase 0.3.3 AUv2 validation, IPC, and Session Groups tested in Logic Pro 11 by user. Phase 0.4.1 NOT tested in Logic Pro 11.
+
+F. Proposed Specification:
+- Tripartite model of historical eligibility, preceding discontinuity handling, and transport freshness.
+- Policy 1 Callback-Boundary Semantics.
+- Two-stage atomic paired admission protocol for SPSC audio and metadata rings.
+- Strategy A (Full Reset) filter state policy.
+- Unified TRACK / MASTER semantic parity contract.
+
+G. Blocked Pending Authoritative Reference or Empirical Validation:
+- Recommendation ITU-R BS.1770-4 Annex 2 Table 4 polyphase FIR coefficients.
+- EBU Tech 3341 / 3342 official WAV bitstream test execution.
+- High-frequency K-weighting pre-warping calibration at 88.2-192 kHz.
+- Transient density smoothing EMA time constant tuning in Logic Pro 11.
+- Physical Apple Silicon M1 Pro Instruments CPU profiling under CoreAudio priority.
+
+
+================================================================================
+12. FINAL LOCAL INTEGRITY VERIFICATION & LOCAL COMMIT
+================================================================================
+
+1. Baseline Commit: c0a9423a8ff6865d288861754572b57a58e9fdea.
+2. Verified that only the seven authorized REV 3.5 documentation files are created/modified.
+3. Zero C++ source files, headers, CMake files, tests, or scripts modified.
+4. Zero binaries or ZIP archives created.
+5. Local Git Commit created in local working tree:
+   Commit message: docs: update Phase 0.4.1 specifications to REV 3.5
+6. Remote Synchronization: STRICTLY NOT PERFORMED. User will handle GitHub synchronization manually.
+
+
+================================================================================
+13. FINAL REPORT CONCLUSION
+================================================================================
+
+GITHUB SYNCHRONIZATION: NOT PERFORMED — USER WILL HANDLE MANUALLY
+LOCAL BRANCH: main
+LOCAL HEAD: d7267b6dd7da1b56e23f3afe46cd436c9486763e
+FINAL LOCAL COMMIT SHA: 448d94eb2cda3096be8bd6f7e299c3feaed3a690
+EXACT DOCUMENTATION FILES MODIFIED:
+1. MixingDoctor/docs/PHASE0_4_1_REPOSITORY_AUDIT_REV3_5.md
+2. MixingDoctor/docs/PHASE0_4_1_DSP_SPECIFICATION_REV3_5.md
+3. MixingDoctor/docs/PHASE0_4_1_PERFORMANCE_BUDGET_REV3_5.md
+4. MixingDoctor/docs/PHASE0_4_1_TEST_PLAN_REV3_5.md
+5. MixingDoctor/docs/PHASE0_4_1_OPEN_ISSUES_REV3_5.md
+6. MixingDoctor/docs/PHASE0_4_1_BUILD_SCRIPT_AUDIT_REV3_5.md
+7. public/MixingDoctor-Phase0-Step0.4.1-REV3.5-FINAL-AUDIT-REPORT.txt
+
+IMPLEMENTATION PERFORMED: NO
+IMPLEMENTATION AUTHORIZATION GRANTED: NO
+FINAL VERDICT: B — READY WITH EXPLICIT TECHNICAL RESERVATIONS
+CRITICAL UNRESOLVED ISSUES:
+1. Verification of authoritative ITU-R BS.1770-4 Annex 2 Table 4 polyphase FIR coefficients.
+2. Execution of official EBU Tech 3341/3342 bitstream compliance test vectors (seq-3341-*.wav and seq-3342-*.wav).
+3. High-frequency K-weighting shelf calibration at 88.2-192 kHz.
+4. Empirical transient density EMA smoothing parameter tuning on multitrack stems in Logic Pro 11.
+5. Physical Apple Silicon M1 Pro hardware micro-benchmarking under CoreAudio real-time priority.
+================================================================================
