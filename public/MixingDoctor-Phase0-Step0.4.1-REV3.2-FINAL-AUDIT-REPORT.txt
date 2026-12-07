@@ -1,0 +1,699 @@
+================================================================================
+MIXING DOCTOR — PHASE 0.4.1 DSP ANALYSIS ENGINE
+SPECIFICATION REV 3.2 — FINAL TARGETED TECHNICAL AUDIT (STANDALONE REPORT)
+================================================================================
+
+REPORT ID          : MD-PHASE-0.4.1-SPEC-REV3_2
+REPOSITORY         : https://github.com/marc79music/MIXING_DOCTOR
+BRANCH             : main
+BASELINE COMMIT    : c0a9423a8ff6865d288861754572b57a58e9fdea (Phase 0 Step 0.3.3 FINAL)
+PREVIOUS SPEC      : Phase 0.4.1 REV 3.1 (MD-PHASE-0.4.1-SPEC-REV3_1)
+AUTHORIZATION      : STRICTLY SPECIFICATION & AUDIT ONLY — ZERO IMPLEMENTATION
+                     (Zero C++, header, Bash script, CMake, test, Protocol V1,
+                      AU binary, or ZIP changes performed.)
+AUDIT VERDICT      : B — READY WITH EXPLICIT TECHNICAL RESERVATIONS
+
+EPISTEMIC CLASSIFICATION LEGEND:
+  [Source Inspection]  Directly verified against commit c0a9423a8ff6865d288861754572b57a58e9fdea.
+  [Math / Calc]        Proven analytically or verified by IEEE-754 double Python calculation.
+  [Simulation]         Deterministic algorithmic simulation (not C++ plugin execution).
+  [Spec Proposal]      Target Phase 0.4.1 specification (NOT yet implemented).
+  [Not Executed]       Requires future C++ compilation, TSan/Catch2, or native Logic Pro 11 run.
+
+================================================================================
+SECTION 0 — BASELINE INTEGRITY & PRESERVED ARCHITECTURAL DECISIONS (OD-1..OD-6)
+================================================================================
+
+Validated Phase 0.3.3 baseline behaviors preserved 100% intact:
+  - Native macOS Apple Silicon arm64 compilation + AUv2 plugins:
+      * MIXING DOCTOR TRACK  (aufx Mdtr MxDr)
+      * MIXING DOCTOR MASTER (aufx Mdms MxDr)
+  - Zero-latency bit-transparent audio pass-through (setLatencySamples(0)).
+  - Multi-track TRACK -> MASTER UDS Protocol V1 IPC, Session Groups 1..4,
+    close/reopen project state restoration, track duplication UID reassignment,
+    and consecutive project isolation.
+
+Locked Architectural Decisions (OD-1 .. OD-6):
+  - OD-1: Compute I (Integrated LUFS) and LRA (plus M and S) on BOTH TrackRuntime
+          and MasterRuntime.
+  - OD-2: Accumulate I and LRA ONLY when (playhead.isPlaying && !isBypassed).
+          M, S, RMS, Sample Peak, True Peak, Crest, Transients, Stereo, and
+          Spectral bands update whenever audio flows (bypassed audio keeps live
+          pass-through meters active without polluting I/LRA).
+  - OD-3: S3 Hybrid spectral architecture: rate-scaled STFT (2048 @ 44.1/48 kHz,
+          4096 @ 88.2/96 kHz, 8192 @ 176.4/192 kHz) + 8th-order Butterworth LPF
+          (300 Hz) + decimation D in {16, 32, 64} -> 9 x 6th-order Butterworth
+          BPFs (25.12..158.49 Hz) at Fs_lf in {2756.25, 3000.0} Hz.
+  - OD-4: Protocol.hpp V1 (TrackFeaturePayloadV1 = 112 B) strictly untouched in
+          Phase 0.4.1; Protocol V2 deferred to Phase 0.4.2.
+  - OD-5: Uniform 4x polyphase FIR True Peak oversampling across all 6 sample
+          rates (44100, 48000, 88200, 96000, 176400, 192000 Hz).
+  - OD-6: Exact ITU-R BS.1770-4 Tables 1-2 K-weighting @ 48 kHz; analytical
+          bilinear transform (unnormalized Stage 2 b2=[1,-2,1]) at 44.1, 88.2,
+          96, 176.4, 192 kHz.
+
+================================================================================
+SECTION 1 — CRITICAL ISSUE A: BASH set -e GLOBAL SCOPE & PIPESTATUS AUDIT
+================================================================================
+
+1.1 Exact Bug Found in REV 3.1 (PHASE0_4_1_BUILD_SCRIPT_AUDIT_REV3_1.md)
+--------------------------------------------------------------------------------
+In REV 3.1, helper function run_logged_stage() executed:
+    set +e
+    "${stage_script}" 2>&1 | tee -a "${LOG_FILE}"
+    pipe_results=( "${PIPESTATUS[@]}" )
+    set -e                 # <-- BUG: line 86 in REV 3.1 BEFORE return!
+    ...
+    return "${cmd_rc}"
+
+And the caller executed:
+    set +e
+    run_logged_stage "build_step0_3.sh" "${SCRIPT_DIR}/build_step0_3.sh"
+    BUILD_RC=$?
+    set -e
+
+Why this fails in Bash (POSIX / Apple Bash 3.2.57):
+  In Bash, `set -e` (errexit) is SHELL-GLOBAL, NOT function-scoped. Executing
+  `set -e` inside run_logged_stage() before `return "${cmd_rc}"` re-enables
+  errexit globally before the function returns! When run_logged_stage returns
+  any non-zero exit code (cmd_rc != 0 or tee_rc != 0), Bash triggers errexit
+  AT THE CALL SITE immediately, aborting the script BEFORE `BUILD_RC=$?` or
+  `INSTALL_RC=$?` executes.
+  Impacts:
+    (a) Error diagnostic lines after `BUILD_RC=$?` are NEVER printed.
+    (b) On `install_step0_3.sh` exit code `2` (auval absent, signed bundles
+        installed), `elif [[ "${INSTALL_RC}" -eq 2 ]]` is NEVER reached, dropping
+        the `PARTIAL (exit 2)` status banner and exiting via errexit abort.
+
+REV 3.2 Mandatory Ownership Rule:
+  - Top-level caller code EXCLUSIVELY toggles `set +e` and `set -e`.
+  - Helper functions (run_logged_stage, log_msg) MUST NEVER call `set -e` or
+    `set +e`.
+  - run_logged_stage() checks `if [[ "$-" == *e* ]]; then return 99; fi` as a
+    fail-fast guard against accidental invocation with errexit enabled.
+
+1.2 Line-by-Line Audit of Baseline Scripts (Untouched at Baseline Commit)
+--------------------------------------------------------------------------------
+[Source Inspection] MixingDoctor/scripts/:
+  1. scripts/build_step0_3.sh (46 lines):
+     - `set -euo pipefail` (line 2).
+     - `ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"` (line 4),
+       `OS_NAME="$(uname -s)"` (line 6): clean command substitutions.
+     - `find "${BUILD_DIR}/plugins" -maxdepth 4 -name "*.component" -print || true`
+       (line 42): intentional non-fatal listing. No `!` + `$?`, no PIPESTATUS bugs.
+  2. scripts/install_step0_3.sh (377 lines):
+     - `set -euo pipefail` (line 9).
+     - `cleanup_and_rollback()` (lines 182-264): clears traps and sets `set +e`
+       (line 193) solely inside terminal EXIT trap before `exit "${exit_code}"`
+       (line 263).
+     - Observation 1 (exit-code ambiguity on rollback failure): `rollback_failed=1`
+       is reported to stderr (`CRITICAL ERROR`) at lines 248-256, but line 263
+       still exits with `${exit_code}` (`1`), so caller cannot distinguish
+       verified rollback (`exit 1`) from failed rollback (`rollback_failed=1`)
+       by exit code alone (must inspect log/stderr). Kept untouched per no-code
+       mandate.
+     - Observation 2 (`pipefail` + `grep -q` SIGPIPE risk, line 172):
+       `if plutil -convert xml1 -o - "${plist_path}" | grep -q "<key>resourceUsage</key>"; then`
+       Under `set -o pipefail`, if `grep -q` exits immediately on match before
+       `plutil` finishes writing, `plutil` receives SIGPIPE (141) and the
+       pipeline returns 141 (evaluates FALSE in `if` even when matched!).
+       Masked on small `<4 KiB` plists where write() finishes in one buffer.
+       Documented for future Phase 0.4.1/0.4.2 hardening; untouched now.
+     - `!` negations (lines 124, 129, 158) all return `1` immediately without
+       reading `$?`. SHA-256 manifest checks (`cmp -s`, `diff -u || true`) sound.
+     - Exit codes: 0 = installed+signed+auval pass; 1 = error/rollback;
+       2 = installed+signed, auval not found.
+  3. scripts/uninstall_step0_3.sh (21 lines):
+     - `set -euo pipefail` (line 2), `killall -9 ... || true` (line 17). Sound.
+
+1.3 Audit of Every Construct in Proposed REV 3.2 build_and_install.sh
+--------------------------------------------------------------------------------
+  - Log pre-flight: `set +e; mkdir -p ...; MKDIR_RC=$?; ... : > "${LOG_FILE}";
+    LOG_INIT_RC=$?; set -e` -> top-level owns `set +e`/`set -e`, exits 1 cleanly.
+  - `run_logged_stage`: never modifies `set -e`; asserts `[[ "$-" != *e* ]]`;
+    executes `"${stage_script}" 2>&1 | tee -a "${LOG_FILE}"` immediately followed
+    by `pipe_results=( "${PIPESTATUS[@]}" )` (zero intervening statements);
+    distinguishes `tee_rc` vs `cmd_rc` (if both non-zero, prints both and returns
+    `cmd_rc`; if only `tee_rc != 0`, returns `tee_rc`).
+  - Caller capture: `set +e; run_logged_stage ...; BUILD_RC=$?; set -e` and
+    `set +e; run_logged_stage ...; INSTALL_RC=$?; set -e` -> errexit remains
+    disabled across `return`, guaranteeing exact `BUILD_RC` / `INSTALL_RC`
+    capture (0, 1, 2, 13, 127, 130, 143).
+  - Post-install banners: `log_msg ... || echo ... >&2` prevents late disk-full
+    `tee` failure from clobbering `exit 0` or `exit 2`.
+  - Bundle lookup `$()`: `find ... | head -n 1 || true` prevents `SIGPIPE` abort
+    under `pipefail`; `lipo -archs` checks every architecture in
+    `MD_OSX_ARCHITECTURES`.
+
+1.4 Complete REV 3.2 Bash 3.2.57 Reference Specification (build_and_install.sh)
+--------------------------------------------------------------------------------
+```bash
+#!/usr/bin/env bash
+# REV 3.2 Verified Bash 3.2.57+ specification for build_and_install.sh (macOS).
+# SPECIFICATION-ONLY REFERENCE: NOT written to scripts/build_and_install.sh.
+set -euo pipefail
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "[MixingDoctor] ERROR: build_and_install.sh requires macOS (Darwin)." >&2
+  exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+BUILD_DIR="${ROOT_DIR}/build"
+LOG_DIR="${MD_LOG_DIR:-${ROOT_DIR}/build_logs}"
+TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
+LOG_FILE="${LOG_DIR}/build_and_install_${TIMESTAMP}.log"
+EXPECTED_ARCHES_RAW="${MD_OSX_ARCHITECTURES:-arm64}"
+
+set +e
+mkdir -p "${LOG_DIR}" 2>/dev/null
+MKDIR_RC=$?
+if [[ "${MKDIR_RC}" -eq 0 ]]; then
+  : > "${LOG_FILE}" 2>/dev/null
+  LOG_INIT_RC=$?
+else
+  LOG_INIT_RC="${MKDIR_RC}"
+fi
+set -e
+
+if [[ "${LOG_INIT_RC}" -ne 0 ]]; then
+  echo "[MixingDoctor] ERROR: Cannot create or write log file '${LOG_FILE}' (exit=${LOG_INIT_RC})." >&2
+  exit 1
+fi
+
+log_msg() {
+  printf '%s\n' "$*" | tee -a "${LOG_FILE}"
+}
+
+# Contract: Caller MUST disable errexit (set +e) around invocation and re-enable (set -e)
+# immediately after capturing $?. Helper MUST NEVER mutate set -e / set +e globally.
+run_logged_stage() {
+  local stage_label="$1"
+  local stage_script="$2"
+  local pipe_results=()
+  local cmd_rc=1
+  local tee_rc=1
+
+  if [[ "$-" == *e* ]]; then
+    echo "[MixingDoctor] INTERNAL ERROR: run_logged_stage(${stage_label}) called with set -e active." >&2
+    return 99
+  fi
+
+  printf '%s\n' "[MixingDoctor] === Stage: ${stage_label} ===" | tee -a "${LOG_FILE}" || true
+  "${stage_script}" 2>&1 | tee -a "${LOG_FILE}"
+  pipe_results=( "${PIPESTATUS[@]}" )
+
+  cmd_rc="${pipe_results[0]:-1}"
+  tee_rc="${pipe_results[1]:-1}"
+
+  if [[ "${tee_rc}" -ne 0 ]]; then
+    echo "[MixingDoctor] ERROR: Logging (tee) failure during ${stage_label} (tee_rc=${tee_rc}, cmd_rc=${cmd_rc})." >&2
+    if [[ "${cmd_rc}" -ne 0 ]]; then
+      return "${cmd_rc}"
+    fi
+    return "${tee_rc}"
+  fi
+  return "${cmd_rc}"
+}
+
+set +e
+run_logged_stage "build_step0_3.sh" "${SCRIPT_DIR}/build_step0_3.sh"
+BUILD_RC=$?
+set -e
+
+if [[ "${BUILD_RC}" -ne 0 ]]; then
+  echo "[MixingDoctor] ERROR: Build stage failed (exit=${BUILD_RC}). See ${LOG_FILE}" >&2
+  exit "${BUILD_RC}"
+fi
+
+TRACK_BUNDLE="$(find "${BUILD_DIR}" -path "*/AU/MIXING DOCTOR TRACK.component" -type d | head -n 1 || true)"
+MASTER_BUNDLE="$(find "${BUILD_DIR}" -path "*/AU/MIXING DOCTOR MASTER.component" -type d | head -n 1 || true)"
+
+if [[ -z "${TRACK_BUNDLE}" || ! -d "${TRACK_BUNDLE}" || -z "${MASTER_BUNDLE}" || ! -d "${MASTER_BUNDLE}" ]]; then
+  echo "[MixingDoctor] ERROR: Built AUv2 .component bundles missing under ${BUILD_DIR}. Aborting before install." >&2
+  exit 1
+fi
+
+TRACK_BIN="${TRACK_BUNDLE}/Contents/MacOS/MIXING DOCTOR TRACK"
+MASTER_BIN="${MASTER_BUNDLE}/Contents/MacOS/MIXING DOCTOR MASTER"
+
+if [[ ! -f "${TRACK_BIN}" || ! -f "${MASTER_BIN}" ]]; then
+  echo "[MixingDoctor] ERROR: Mach-O binary missing inside built .component bundle." >&2
+  exit 1
+fi
+
+if ! command -v lipo >/dev/null 2>&1; then
+  echo "[MixingDoctor] ERROR: macOS lipo tool not found." >&2
+  exit 1
+fi
+
+EXPECTED_ARCHES_SPACE="${EXPECTED_ARCHES_RAW//;/ }"
+TRACK_ARCHES="$(lipo -archs "${TRACK_BIN}")"
+MASTER_ARCHES="$(lipo -archs "${MASTER_BIN}")"
+log_msg "[MixingDoctor] Verified TRACK archs: [${TRACK_ARCHES}], MASTER archs: [${MASTER_ARCHES}] (expected: ${EXPECTED_ARCHES_SPACE})"
+
+for req_arch in ${EXPECTED_ARCHES_SPACE}; do
+  case " ${TRACK_ARCHES} " in
+    *" ${req_arch} "*) ;;
+    *)
+      echo "[MixingDoctor] ERROR: TRACK binary missing requested arch '${req_arch}' (found: ${TRACK_ARCHES})." >&2
+      exit 1
+      ;;
+  esac
+  case " ${MASTER_ARCHES} " in
+    *" ${req_arch} "*) ;;
+    *)
+      echo "[MixingDoctor] ERROR: MASTER binary missing requested arch '${req_arch}' (found: ${MASTER_ARCHES})." >&2
+      exit 1
+      ;;
+  esac
+done
+
+set +e
+run_logged_stage "install_step0_3.sh" "${SCRIPT_DIR}/install_step0_3.sh"
+INSTALL_RC=$?
+set -e
+
+if [[ "${INSTALL_RC}" -eq 0 ]]; then
+  log_msg "[MixingDoctor] SUCCESS: Build, arch check, install, and auval passed. Log: ${LOG_FILE}" || \
+    echo "[MixingDoctor] SUCCESS: Build, arch check, install, and auval passed (final log write failed). Log: ${LOG_FILE}" >&2
+  exit 0
+elif [[ "${INSTALL_RC}" -eq 2 ]]; then
+  log_msg "[MixingDoctor] PARTIAL (exit 2): Installed & signed, auval not found. Log: ${LOG_FILE}" || \
+    echo "[MixingDoctor] PARTIAL (exit 2): Installed & signed, auval not found (final log write failed). Log: ${LOG_FILE}" >&2
+  exit 2
+else
+  echo "[MixingDoctor] ERROR: Install stage failed (exit=${INSTALL_RC}; see rollback output in ${LOG_FILE})." >&2
+  exit "${INSTALL_RC}"
+fi
+```
+
+================================================================================
+SECTION 2 — CRITICAL ISSUE B: PLAYHEAD PUBLICATION FRESHNESS AUDIT
+================================================================================
+
+2.1 Verified Baseline Concurrency State [Source Inspection]
+--------------------------------------------------------------------------------
+Files inspected:
+  - core/include/md/SpscAudioRingBuffer.hpp (lines 16-22, 42-50, 75-90, 112-162, 205-286)
+  - plugins/common/MixingDoctorPluginUtils.hpp (lines 16-44)
+  - plugins/track/TrackPluginProcessor.cpp (lines 65-113)
+  - plugins/master/MasterPluginProcessor.cpp (lines 65-113)
+  - core/src/TrackRuntime.cpp (lines 502-577, 706-757, 917-943, 1055-1070)
+  - core/src/MasterRuntime.cpp (lines 212-282, 373-431)
+
+Baseline verification:
+  1. All 5 shared seqlock fields (playheadSeq_, playheadDawTimeBits_,
+     playheadBpmBits_, playheadSteadyNs_, playheadFlags_) are std::atomic with
+     is_always_lock_free static_asserts (SpscAudioRingBuffer.hpp:42-47, 255-258).
+  2. updatePlayheadLockFree() (lines 260-270) and tryReadLatestPlayhead()
+     (lines 231-250) use std::memory_order_seq_cst total order S ([atomics.order]/3-4).
+     No PlayheadSnapshot struct is shared directly between threads.
+  3. is_always_lock_free applies per atomic variable, NOT to algorithmic progress:
+     writer updatePlayheadLockFree() is wait-free (7 fixed atomic ops), whereas
+     unbounded reader retries can starve. Capping retries at 4 bounds worker
+     work (<= 24 atomic loads).
+  4. capturePlayhead() (MixingDoctorPluginUtils.hpp:26-44) ALWAYS populates
+     snap.steadyTimestampNs = steadyNowNs() (line 28) on EVERY audio callback
+     (even if playHead == nullptr or dawTimeValid == false), and pushBlock()
+     ALWAYS calls updatePlayheadLockFree(playhead) (lines 117, 130, 159).
+  5. Baseline TrackRuntime.cpp:742 ignores `false` from tryReadLatestPlayhead()
+     and forwards zeroed PlayheadSnapshot{} (`isPlaying = false`).
+  6. Baseline MasterRuntime.cpp:216, 232 ignores `bool /*isBypassed*/` and lines
+     398-408 never read playhead state at all (fails OD-1 + OD-2).
+
+2.2 Critical Bug Found in REV 3.1 Freshness Policy
+--------------------------------------------------------------------------------
+REV 3.1 (PHASE0_4_1_REPOSITORY_AUDIT_REV3_1.md line 112) updated:
+    `lastValidSteadyNs_ = steadyNowNs()`  <-- WORKER READ CLOCK!
+every time `tryReadLatestPlayhead(ph)` returned `true`.
+
+Why this fails:
+  When the DAW stops calling processBlock() without calling releaseResources()
+  (e.g., Logic Pro stops/pauses audio engine, track freeze, host auto-bypass,
+  or test producer stall while last playhead had `isPlaying = true`),
+  playheadSeq_ rests permanently at an EVEN value 2m. On every 15ms/66ms worker
+  tick, tryReadLatestPlayhead(ph) keeps returning `true` on the IDENTICAL old
+  snapshot, endlessly resetting `lastValidSteadyNs_ = steadyNowNs()`. Thus the
+  150 ms TTL NEVER expires and `isPlaying = true` remains latched forever!
+
+2.3 Evaluation of Freshness Strategies (A vs B vs C) [Spec Proposal]
+--------------------------------------------------------------------------------
+  - Strategy A (Anchor on Callback `ph.steadyTimestampNs`):
+      Age = `nowNs > ph.steadyTimestampNs ? (nowNs - ph.steadyTimestampNs) : 0`.
+      Detects stalled audio producer once age > 150 ms even when seqlock returns
+      `true`, because `ph.steadyTimestampNs` never updates when callbacks stop.
+      Limitation alone: cannot distinguish two different publications if a test
+      or coarse clock repeats a timestamp, and does not align blocks during drain.
+  - Strategy B (Monotonic Audio `pubGen` / Seqlock Seq + Callback `steadyTimestampNs`):
+      Exposes `pubGen` (`uint64_t` monotonic per-callback counter, or exposed
+      seqlock even sequence `s2`). Worker knows deterministically when `pubGen >
+      lastSeenPubGen_` (genuine new publication) vs `pubGen == lastSeenPubGen_`
+      (re-read of unchanged seqlock). Updates `lastAudioCallbackSteadyNs_` ONLY
+      on new `pubGen`, using `ph.steadyTimestampNs`, and expires strictly when
+      `(nowNs - lastAudioCallbackSteadyNs_) > 150 ms`.
+  - Strategy C (Block-Attached `BlockDescriptor` SPSC + Callback Timestamp):
+      Pairs audio PCM with exact per-block `(pubGen, steadyTimestampNs,
+      isPlaying, dawTimeValid, isBypassed, dawTimeSec)` during active audio flow,
+      and uses Strategy B (`lastAudioCallbackSteadyNs_` + seqlock `pubGen`) when
+      audio queue is empty or `numSamples == 0`.
+
+SELECTED ARCHITECTURE: Strategy B + Strategy C combined.
+TTL Justification (150 ms = 150,000,000 ns):
+  - Exceeds max standard DAW host buffer period (4096 / 44100 = 92.9 ms).
+  - Survives ~2.27 x kFeatureInterval (66 ms) of micro-contention.
+  - Bounds worst-case post-stall overrun to <= 1.5 LUFS 100 ms sub-blocks.
+
+2.4 Complete 13-Row Playhead Lifecycle & Transport Freshness Matrix
+--------------------------------------------------------------------------------
+  #1  4 seqlock read failures within 150 ms:
+      If `hasValid && (nowNs - lastAudioCallbackSteadyNs_) <= 150 ms`: enter
+      `ContendedGrace` and keep `lastValidPlayhead_`; else `Expired`/`Unknown`
+      (`effectiveIsPlaying = false`). Zero spurious pauses.
+  #2  Audio callbacks stop while seqlock stays even & valid (`isPlaying=true`):
+      `tryReadLatestPlayhead` returns `true` with unchanged `pubGen == lastSeenPubGen_`
+      and old `ph.steadyTimestampNs`. `lastAudioCallbackSteadyNs_` is NOT reset!
+      At `(nowNs - lastAudioCallbackSteadyNs_) > 150 ms`: transitions to `Expired`
+      (`effectiveIsPlaying = false`), freezing I/LRA while preserving totals.
+  #3  DAW startup before first audio block (`Unknown`):
+      `hasValid = false`, `effectiveIsPlaying = false`, `dawTimeValid = false`.
+      Zero I/LRA accumulation.
+  #4  Maximum stale grace duration (150 ms):
+      Hard bound `<= 150,000,000 ns` from `lastAudioCallbackSteadyNs_`.
+  #5  Playback Stop (`isPlaying: true -> false`):
+      Block boundary triggers immediate flush of 100 ms / 400 ms / 3 s sliding
+      LUFS windows and halts I/LRA accumulation while preserving totals.
+  #6  Playback Start (`isPlaying: false -> true`):
+      Block boundary flushes pre-start sliding windows, enters `Valid`
+      (`isPlaying = true`), starts clean 100 ms sub-block accumulation.
+  #7  Project Close / Reopen:
+      `releaseResources()` / `prepareToPlay()` zeroes ring, descriptors,
+      analyzer, `lastSeenPubGen_ = 0`, `lastAudioCallbackSteadyNs_ = 0`, `Unknown`.
+  #8  Project Switch (2 consecutive projects):
+      Full instance/prepare isolation; zero cross-project loudness carryover.
+  #9  Loop Wrap (`dawTimeSec` backward jump while `dawTimeValid && isPlaying`):
+      `kAudioDiscontinuity` resets TP FIR delay lines & partial LUFS sliding
+      windows at exact block boundary; preserves I/LRA histograms across loops.
+  #10 Seek / Timeline Scrub (`|currDawTime - expectedDawTime| > 250 ms`):
+      Same boundary discontinuity reset of TP FIR + partial sliding windows;
+      prevents pre/post-seek audio blending into one 400 ms / 3 s block.
+  #11 Ring / Descriptor Overflow Drop (`droppedAudioSamples` delta > 0):
+      Producer flags `pendingDiscontinuity_` -> next accepted BlockDescriptor sets
+      `kDiscontinuityBeforeBlock` -> worker resets TP FIR & partial windows.
+  #12 Sample Rate Change (`prepare(newFs, ...)`) & Explicit `reset()`:
+      Reconfigures DspAnalysisEngine, descriptor capacity, and resets state to
+      `Unknown`.
+  #13 Plugin Bypass & Reactivation (`processBlockBypassed <-> processBlock`):
+      Per-block `isBypassed` flag triggers clean OD-2 boundary split on BOTH
+      TrackRuntime and MasterRuntime: bypass flushes partial LUFS sliding
+      windows and excludes audio from I/LRA (keeping M/S live); reactivation
+      resumes cleanly.
+
+================================================================================
+SECTION 3 — CRITICAL ISSUE C: AUDIO BLOCK / PLAYHEAD / BYPASS ASSOCIATION
+================================================================================
+
+3.1 Verified Baseline Gap [Source Inspection]
+--------------------------------------------------------------------------------
+- TrackRuntime.cpp:507, 526 writes `isBypassed_` to a standalone relaxed atomic.
+- TrackRuntime.cpp:716-724 drains ALL queued blocks into analyzer_.pushSamples()
+  first, and only AFTER draining reads `ring_.tryReadLatestPlayhead(ph)` once
+  (line 742) and reads `isBypassed_` inside `sendFeatureFrame()` (line 935).
+- MasterRuntime.cpp:216, 232 ignores `bool /*isBypassed*/` and lines 376-408
+  never read playhead state.
+- Defect: When a 66 ms worker tick drains multiple callbacks spanning play->stop,
+  stop->play, bypass->active, active->bypass, seek, or loop wrap, ONLY the
+  post-drain final state is applied retroactively to ALL drained blocks.
+
+3.2 Comparison of 3 Deterministic Association Architectures (11 Dimensions)
+--------------------------------------------------------------------------------
+  Strategy 1: Inline Metadata Embedded in Audio Ring
+    - Layout: Interleaved/framed headers inside `buffers_[ch]`.
+    - RAM: ~0 B extra ring, breaks pow2 frame sizing unless over-allocated.
+    - RT Safety: Zero alloc/lock, but complicates planar SIMD/memcpy & wrap.
+    - Transition/Split/Overflow: Desync risk on partial writes; hard to test.
+    - Baseline Impact: High refactor of validated SpscAudioRingBuffer PCM layout.
+
+  Strategy 2: Lock-Free Fixed-Size SPSC BlockDescriptor Queue Synchronized by
+              Sample Cursor [SELECTED FOR REV 3.2]
+    - Layout: Unchanged planar `buffers_[ch]` + parallel contiguous pow2 vector
+      `metaRing_` of 40-byte trivially copyable `BlockDescriptor` structs.
+    - RAM: 40 B x {4096 @ 44.1/48k = 160 KiB; 8192 @ 88.2/96k = 320 KiB;
+      16384 @ 176.4/192k = 640 KiB} -> holds full 2.0 s down to 32-sample blocks.
+    - RT Safety: Zero heap allocs, zero locks, wait-free bounded producer write
+      (40 B store + 1 release store, < 5 ns).
+    - Ordering Proof: Producer stores `metaRing_[metaW]`, releases `metaWriteIdx_`,
+      THEN releases `writePos_`. Worker acquires `writePos_` then `metaWriteIdx_`;
+      every readable audio sample guarantees its BlockDescriptor is visible.
+    - Overflow: Pre-checked atomically (`audioFree >= numSamples && metaFree >= 1`)
+      BEFORE writing either PCM or descriptor. If insufficient, drops block,
+      increments `droppedSamples_`, sets `pendingDiscontinuity_ = true`, updates
+      latest seqlock -> ZERO PCM/descriptor desynchronization possible.
+    - 0-Sample & Null Callbacks: Do NOT push to `metaRing_`; update latest
+      seqlock (`pubGen`, `steadyTimestampNs`, `isPlaying`, `isBypassed`) so idle
+      freshness stays active.
+    - Partial Drain: Worker maintains `currentDescRemaining_`; pops
+      `min({available, kDrainChunkFrames, currentDescRemaining_})` so a 4096-sample
+      block drained in 2048-sample chunks retains identical metadata across halves.
+    - tapAudioDouble() 512-Chunking: Advances `dawTimeSec += offset / Fs` per
+      512-sample sub-chunk (and sets `kDiscontinuityBeforeBlock` on chunk 0 only)
+      so internal chunking never mimics a seek!
+    - Baseline Impact: Minimal additive layer; PCM ring unchanged.
+
+  Strategy 3: Coalesced SPSC Transition-Event Log + Seqlock
+    - Layout: 256-slot TransitionEvent ring (10 KiB) emitting entries only when
+      `(isPlaying, isBypassed, dawTimeValid)` flips, plus seqlock for `steadyNs`.
+    - Trade-off: Smaller RAM (10 KiB vs 160-640 KiB), but weaker continuous
+      per-block `dawTimeSec` scrub/loop detection and dual-source state merging.
+
+3.3 Selected `BlockDescriptor` Struct (40 B) & Exact `OD-2` Split Contract
+--------------------------------------------------------------------------------
+```cpp
+struct BlockDescriptor { // 40 bytes, trivially copyable
+    uint64_t startSamplePos = 0;     // Matches writePos_ at block admission
+    uint64_t pubGen = 0;             // Monotonic audio callback generation
+    uint64_t steadyTimestampNs = 0;  // Audio-callback steady_clock timestamp
+    double   dawTimeSec = 0.0;       // Host position at block start
+    uint32_t numSamples = 0;         // Frame count in PCM ring
+    uint8_t  flags = 0;              // bit0:isPlaying, bit1:dawTimeValid,
+                                     // bit2:isBypassed, bit3:discontinuityBeforeBlock
+    uint8_t  reserved[3]{};
+};
+```
+Worker Transition Rule (`TrackRuntime` AND `MasterRuntime`):
+  Before pushing `toPop` samples for the active descriptor into `DspAnalysisEngine`:
+  - `newGateActive = desc.isPlaying && !desc.isBypassed && !freshnessExpired`
+  - `discontinuity = desc.discontinuityBeforeBlock || dawTimeJumpDetected`
+  - If `discontinuity`: `resetTruePeakDelayLines()` + `flushSlidingLoudnessWindows()`
+    (preserves I & LRA histograms).
+  - Else if `newGateActive != prevGateActive`: `flushSlidingLoudnessWindows()`
+    (halts or starts clean 100ms sub-block without stop/bypass bleed).
+  - Then call `analyzer_.pushSamplesBlock(ptrs, ch, toPop, newGateActive)`.
+
+================================================================================
+SECTION 4 — ISSUE D: LRA (EBU TECH 3342 v3.0) & 16-SCENARIO VERIFICATION
+================================================================================
+
+4.1 EBU Tech 3342 v3.0 Confrontation & Percentile Convention
+--------------------------------------------------------------------------------
+- Short-term blocks (S): `3.0 s` sliding K-weighted power (`30 x 100 ms`), `100 ms` hop.
+- Absolute gate: unquantized `L_S > -70.0 LUFS` evaluated **BEFORE** inserting
+  into the `0.05 LU` histogram (eliminates `-70.0 LUFS` bin-straddling error).
+- Relative gate: exact `double` ungated power sum over blocks `> -70.0 LUFS`
+  gives exact `Gamma_LRA = L_ungated - 20.0 LU`.
+- Sorted `0.05 LU` histogram: `1800` bins covering `[-70.0, +20.0] LUFS` (`28.8 KiB`
+  per instance).
+- **Percentile Convention Documented:**
+  * Primary Exact Reference (`Ref_NR`): nearest-rank `ceil(p * N_rel) - 1` (0-idx),
+    matching histogram cumulative lookup at `ceil(p * N_rel)`.
+  * Linear Interpolation Reference (`Ref_Lin`): `p * (N_rel - 1)` linear
+    interpolation shown alongside to expose small-N step sensitivity (`LRA-05`,
+    `LRA-07`).
+- Short/silent rule: `< 3.0 s` active audio (`N_st == 0`) or `N_rel < 2` ->
+  `kValidLra = 0` (`LRA = 0.0 LU`). Silent blocks (`<= -70.0 LUFS`) are gated
+  and preserve prior valid LRA.
+- **Normative Prohibition:** MIXING DOCTOR explicitly does NOT claim EBU R128 /
+  EBU Tech 3342 compliance solely from this `0.05 LU` histogram approximation;
+  conformity requires running official EBU `seq-3342-*` vectors in C++.
+
+4.2 Complete 16 Deterministic LRA Scenarios [Simulation — NOT Executed in C++]
+--------------------------------------------------------------------------------
+Declared Scenario Count: **16** (`LRA-01` through `LRA-16`, exact 1:1 count match).
+Aggregate Error Metrics across all 16 scenarios (vs nearest-rank `Ref_NR`):
+  * **Max Absolute Error:** `0.0498 LU`  (Internal acceptance `<= 0.10 LU` >=5s; `<= 0.25 LU` 3-4.9s)
+  * **RMS Error:**          `0.0236 LU`
+
+ID     | Scenario (100ms Input Seq)                  | N_st | N_rel | Ref_NR  | Ref_Lin | Hist0.05 | AbsErr | RelErr
+-------|---------------------------------------------|------|-------|---------|---------|----------|--------|-------
+LRA-01 | Uniform ramp [-30,-10] LUFS, 60.0s          |  571 |   571 | 16.1937 | 16.1770 |  16.2000 | 0.0063 |  0.04%
+LRA-02 | Bimodal 10s@-18 + 10s@-28                   |  171 |   171 | 10.0000 | 10.0000 |  10.0000 | 0.0000 |  0.00%
+LRA-03 | Concentrated +-0.178 LU around -23 (32.9s)  |  300 |   300 |  0.2214 |  0.2180 |   0.2500 | 0.0286 | 12.91%
+LRA-04 | Bin-boundary stress (-25.0001 / -15.0499)   |  200 |   200 |  9.9502 |  9.9502 |  10.0000 | 0.0498 |  0.50%
+LRA-05 | Near abs gate (-70.02, -69.97, -20.0)       |  200 |    50 |  7.7813 |  7.0687 |   7.8000 | 0.0187 |  0.24%
+LRA-06 | Near rel gate (-20.0, -40.03, -39.96)      |  200 |   200 | 20.0300 | 20.0300 |  20.0500 | 0.0200 |  0.10%
+LRA-07 | Short program 4.0s (2s@-18 + 2s@-28)         |   11 |    11 |  2.1163 |  2.0212 |   2.1500 | 0.0337 |  1.59%
+LRA-08 | Short program 5.0s (2.5s@-18 + 2.5s@-28)     |   21 |    21 |  4.2245 |  4.2245 |   4.2000 | 0.0245 |  0.58%
+LRA-09 | Program 10.0s (5s@-18 + 5s@-28)              |   71 |    71 | 10.0000 | 10.0000 |  10.0000 | 0.0000 |  0.00%
+LRA-10 | Program 20.0s (10s@-18 + 10s@-28)            |  171 |   171 | 10.0000 | 10.0000 |  10.0000 | 0.0000 |  0.00%
+LRA-11 | Program 30.0s (15s@-18 + 15s@-28)            |  271 |   271 | 10.0000 | 10.0000 |  10.0000 | 0.0000 |  0.00%
+LRA-12 | Long program 12 min (6 dynamic sections)   | 7171 |  7171 | 14.0000 | 14.0000 |  14.0000 | 0.0000 |  0.00%
+LRA-13 | Initial & final silence (5s@-90 edges)     |  271 |   229 |  9.7609 |  9.5914 |   9.8000 | 0.0391 |  0.40%
+LRA-14 | Mid silence (10s@-18 + 6s@-90 + 10s@-28)   |  231 |   199 | 11.7609 | 11.7609 |  11.8000 | 0.0391 |  0.33%
+LRA-15 | Large variation 24 LU (-10,-22,-34,-12)    |  271 |   271 | 24.0000 | 24.0000 |  24.0000 | 0.0000 |  0.00%
+LRA-16 | Constant steady signal (10s @ -23.0 LUFS)  |   71 |    71 |  0.0000 |  0.0000 |   0.0000 | 0.0000 |  0.00%
+
+*(Caveat documented on LRA-06: if >= 10% of active blocks cluster within +-0.025 LU
+around Gamma_LRA, quantized bin-center gating `center >= Gamma_LRA` can flip an
+entire bin collectively; `-70.0 LUFS` straddling is already eliminated by raw check.)*
+
+================================================================================
+SECTION 5 — ISSUE E: TRUE PEAK (OD-5) & ITU-R BS.1770-4 TABLE 4 CONTROL
+================================================================================
+
+5.1 Three Strictly Separated Verification Levels
+--------------------------------------------------------------------------------
+  1. Underestimation Safeguard [Math]:
+       truePeakLinear[c] = max( max_i |x_c[i]|, max_{i,p in 0..3} |y_{c,p}[i]| )
+     Guarantees `truePeakDb[c] >= peakDb[c]` unconditionally. Does NOT prove
+     interpolator accuracy or BS.1770-4 compliance.
+  2. Interpolator Accuracy [Standard]: Accurate continuous-envelope reconstruction
+     (+3.01 dB overshoot at Fs/4, 45 deg; near-Nyquist up to 0.45 Fs).
+  3. Normative Conformity [Not Validated]: FORBIDDEN to claim ITU-R BS.1770-4
+     conformity until official Table 4 literals are transcribed and pass all
+     7 vector categories + official ITU/EBU True Peak reference vectors.
+
+5.2 Mandatory 9-Point Pre-Implementation Table 4 Control Procedure
+--------------------------------------------------------------------------------
+  1. Official Source [UNVERIFIED — NOT YET TRANSCRIBED]:
+     Must extract verbatim from Recommendation ITU-R BS.1770-4 (10/2015),
+     Annex 2, Section 2, Table 4 ("Coefficients for the 48-tap 4-times
+     oversampling polyphase FIR filter"). ZERO coefficients fabricated here.
+  2. Compile-Time Lock: `constexpr std::array<std::array<double, 12>, 4>` +
+     numeric checksum.
+  3. Branch Unity Check: Sum of each branch p in {0..3} = 1.0 +- 1e-6.
+  4. Prototype & Phase Indexing: H[n] (n=0..47) -> h_p[k] = H[4k + p] (k=0..11)
+     aligned chronologically with x[n - k].
+  5. Group Delay & Integer Phase: Half-sample-symmetric 48-tap filter has
+     23.5 oversampled samples (5.875 input samples) delay; NO polyphase branch
+     equals `[0, ..., 1, ..., 0]`, making direct sample-peak max inclusion mandatory.
+  6. Initial Conditions: 24-double mirrored delay line per channel zeroed in
+     prepare() and reset().
+  7. Finite-Vector Boundary Flush: Document causal step Gibbs overshoot
+     (~+0.8..+1.5 dBTP) and provide offline `flushTail(12 zeros)` test helper.
+  8. Discontinuity Reset: Zero delay lines on `kDiscontinuityBeforeBlock`
+     (ring drop, loop wrap, seek).
+  9. 7 Mandatory Test Vector Categories (TP-01 .. TP-07 — NOT EXECUTED):
+     TP-01 Unit impulse + flushTail(12); TP-02 DC (+0.5, -1.0); TP-03 Mid-band
+     sine (997 Hz, 1 kHz); TP-04 Near-Nyquist (0.42..0.47 Fs); TP-05 Fs/4 @ 45
+     deg inter-sample (+3.01 +- 0.15 dBTP across all 6 rates); TP-06 Phase-sensitive
+     stereo (L=-R, arbitrary phase offsets) + Mono; TP-07 Buffer-edge wrap,
+     discontinuity reset, and official ITU-R BS.1770-4 / EBU Tech 3341 vectors.
+
+================================================================================
+SECTION 6 — ISSUE F: S3 HYBRID LF BANK (OD-3) — RIPPLE, GROUP DELAY & 6.11x
+================================================================================
+
+MANDATORY NORMATIVE DISCLAIMER (VERBATIM):
+  "Ce banc IIR est une architecture d'analyse interne. Il ne revendique pas la conformite IEC 61260 Classe 1."
+  (« Ce banc IIR est une architecture d'analyse interne. Il ne revendique pas la conformité IEC 61260 Classe 1. »)
+
+6.1 8th-Order Butterworth LPF (fc = 300 Hz) Across All 6 Sample Rates [Math/Calc]
+--------------------------------------------------------------------------------
+Equations (K=2Fs, wc=K*tan(pi*300/Fs), theta_k = pi*(2k+9)/16, k=0..3):
+  c0 = K^2 - 2*K*wc*cos(theta_k) + wc^2,  c1 = -2*K^2 + 2*wc^2,  c2 = K^2 + 2*K*wc*cos(theta_k) + wc^2
+  b0 = b2 = wc^2/c0,  b1 = 2*b0,  a1 = c1/c0,  a2 = c2/c0.  (min(1-|p|) = 1.913e-3 @ 192k)
+
+Rate(Hz)| D |Fs_lf(Hz)|Gain[25,160]Hz(dB)  |177.83Hz |300Hz   |Worst k=1 Alias Edge    |LPF tau_g[25,160]Hz(ms)|(samples)
+--------|---|---------|--------------------|---------|--------|------------------------|------------------------|---------
+ 44,100 |16 | 2756.25 |[-0.000185,+0.000000]|-0.001007|-3.0103 |2578.42 Hz: -150.25 dB  | 2.7256 .. 3.0601 ms    |120.2..135.0
+ 48,000 |16 | 3000.00 |[-0.000185,+0.000000]|-0.001008|-3.0103 |2822.17 Hz: -156.54 dB  | 2.7257 .. 3.0602 ms    |130.8..146.9
+ 88,200 |32 | 2756.25 |[-0.000185,+0.000000]|-0.001009|-3.0103 |2578.42 Hz: -149.67 dB  | 2.7259 .. 3.0603 ms    |240.4..269.9
+ 96,000 |32 | 3000.00 |[-0.000185,+0.000000]|-0.001009|-3.0103 |2822.17 Hz: -155.95 dB  | 2.7259 .. 3.0603 ms    |261.7..293.8
+176,400 |64 | 2756.25 |[-0.000185,+0.000000]|-0.001009|-3.0103 |2578.42 Hz: -149.53 dB  | 2.7260 .. 3.0603 ms    |480.9..539.8
+192,000 |64 | 3000.00 |[-0.000185,+0.000000]|-0.001009|-3.0103 |2822.17 Hz: -155.80 dB  | 2.7260 .. 3.0603 ms    |523.4..587.6
+
+- LPF passband ripple in [25, 160] Hz: 0.000185 dB monotone Butterworth droop (zero oscillatory ripple).
+- LPF group delay at 300 Hz: 4.853..4.855 ms across all 6 rates.
+
+6.2 Nine 6th-Order Butterworth BPFs (m=-16..-8, 25.12..158.49 Hz) [Math/Calc]
+--------------------------------------------------------------------------------
+Equations (K=2*Fs_lf, w1=K*tan(pi*f1/Fs_lf), w2=K*tan(pi*f2/Fs_lf), w0^2=w1*w2, B=w2-w1,
+rA,rB = 0.5*(B*p1 +- sqrt((B*p1)^2 - 4*w0^2)) with p1 = -0.5 + j*sqrt(3)/2):
+  b0 = -b2 = B*K/c0,  b1 = 0,  a1 = (-2*K^2+2*beta)/c0,  a2 = (K^2-alpha*K+beta)/c0,
+  normalized at fc via S0. min(1-|p|) = 0.00273 @ 25.12 Hz / 3000 Hz.
+
+Band(m) | fc(Hz) |[f1, f2] Hz   |+-1/3 oct|+-1 oct  |tau_g@fc(ms)|tau_g[f1,f2](ms)   |tau_g Min..Max(ms) |Combined tau_g@fc
+--------|--------|--------------|---------|---------|------------|-------------------|-------------------|-----------------
+0 (-16) |  25.12 |[ 22.39, 28.18]|-18.30 dB|-48.78 dB| 109.825 ms | 155.04 / 123.18 ms| 109.12 .. 166.46  | 112.55 ms
+1 (-15) |  31.62 |[ 28.18, 35.48]|-18.30 dB|-48.78 dB|  87.237 ms | 123.15 /  97.85 ms|  86.68 .. 132.21  |  89.97 ms
+2 (-14) |  39.81 |[ 35.48, 44.67]|-18.30 dB|-48.79 dB|  69.294 ms |  97.81 /  77.74 ms|  68.85 .. 105.01  |  72.04 ms
+3 (-13) |  50.12 |[ 44.67, 56.23]|-18.30 dB|-48.80 dB|  55.042 ms |  77.68 /  61.76 ms|  54.69 ..  83.40  |  57.80 ms
+4 (-12) |  63.10 |[ 56.23, 70.79]|-18.30 dB|-48.82 dB|  43.721 ms |  61.69 /  49.07 ms|  43.44 ..  66.24  |  46.50 ms
+5 (-11) |  79.43 |[ 70.79, 89.13]|-18.30 dB|-48.84 dB|  34.728 ms |  48.99 /  39.00 ms|  34.51 ..  52.60  |  37.54 ms
+6 (-10) | 100.00 |[ 89.13,112.20]|-18.31 dB|-48.89 dB|  27.584 ms |  38.89 /  31.00 ms|  27.41 ..  41.76  |  30.44 ms
+7 ( -9) | 125.89 |[112.20,141.25]|-18.31 dB|-48.94 dB|  21.910 ms |  30.86 /  24.65 ms|  21.77 ..  33.14  |  24.84 ms
+8 ( -8) | 158.49 |[141.25,177.83]|-18.32 dB|-49.05 dB|  17.402 ms |  24.48 /  19.61 ms|  17.29 ..  26.29  |  20.45 ms
+
+- Individual BPF passband [f1, f2]: maximally flat Butterworth (0.000 dB @ fc,
+  -3.010 dB @ f1/f2, zero Chebyshev ripple). ENBW/BW = 1.047 (+0.200 dB).
+- Composite 9-band power-sum ripple across [25.12, 158.49] Hz:
+  [+0.0054, +0.3188] dB @ 3000 Hz (0.3134 dB p-p); [+0.0053, +0.3193] dB @ 2756.25 Hz.
+- Alias-Zone Attenuation (k*Fs_lf +- [22.39, 177.83] Hz, k=1..D/2):
+  Broadband >500 Hz white-noise leakage in Band 8 is -149.41..-156.32 dBFS across
+  all 6 rates (clearing <= -120.0 dBFS threshold by ~29 dB).
+- 6.11x LF CPU Reduction Derivation @ 192 kHz (5-MAC standard DF-II-T):
+  * Undecimated LF: 9 bands * 3 biquads * 5 MAC * 2 ch * 192k = 51.84M MAC/s.
+  * Decimated S3 LF (D=64): LPF (4*5*2*192k = 7.68M) + BPF (9*3*5*2*3k = 0.81M)
+    = 8.49M MAC/s. Ratio: 51.84 / 8.49 = 6.106x -> 6.11x LF reduction (4.75x @
+    44.1/48k, 5.57x @ 88.2/96k; 1.78x total per-track DSP reduction 99.07M -> 55.72M).
+    (With b1=0 4-MAC BPF optimization: 41.47M -> 8.33M = 4.98x.)
+
+================================================================================
+SECTION 7 — OTHER METRICS, MEMORY, PERFORMANCE & ARITHMETIC SUMMARY
+================================================================================
+
+- K-Weighting (OD-6): Unity-K 1 kHz 0 dBFS sine = -3.7013 LUFS Mono, -0.6910
+  LUFS Stereo (-0.691 + 10*log10(sum G_i z_i)); Full K @ 48k 997 Hz = -3.0103 /
+  0.0000 LUFS, 1000 Hz = -3.0036 / +0.0067 LUFS.
+- Preallocated NEW Phase 0.4.1 RAM per Stereo Instance [Math/Calc]:
+  * Pure DSP (TP + K-W + I/LRA Hist + STFT + S3): ~117 KiB (44.1/48k),
+    ~173 KiB (88.2/96k), ~285 KiB (176.4/192k).
+  * Including SPSC BlockDescriptor queue (4096/8192/16384 x 40 B): ~277 KiB /
+    ~493 KiB / ~925 KiB per instance (~17.3 / ~30.8 / ~57.8 MiB for 64 tracks).
+- Total Stereo Per-Track Arithmetic [Math/Calc]:
+  44.1k: 12.46M MAC/s | 48k: 13.58M | 88.2k: 25.08M | 96k: 27.31M |
+  176.4k: 51.19M | 192k: 55.72M MAC/s (64 tracks @ 192k = 3.57 GMAC/s).
+- Empirical Measurements [Not Executed]: ZERO Phase 0.4.1 benchmarks executed;
+  64-track / 192 kHz Apple Silicon M1 Pro / Logic Pro 11 performance unmeasured.
+
+================================================================================
+SECTION 8 — REMAINING BLOCKERS, NATIVE TESTS & VERDICT
+================================================================================
+
+Remaining Open Reservations / Blockers before Implementation Sign-Off / Conformity:
+  1. [BLOCKER - True Peak] Verbatim transcription & checksum of the 48 ITU-R
+     BS.1770-4 Annex 2 Table 4 coefficients from the official ITU PDF + passing
+     TP-01..TP-07 & official ITU/EBU True Peak vectors.
+  2. [BLOCKER - LUFS/LRA Conformity] Passing official EBU Tech 3341 (seq-3341-*)
+     & Tech 3342 (seq-3342-*) test vectors across all 6 sample rates.
+  3. [OPEN] Non-48 kHz OD-6 K-weighting verification up to 20 kHz.
+  4. [OPEN] Experimental calibration of Metric F Transient Density thresholds.
+  5. [NOT IMPLEMENTED] C++ implementation of BlockDescriptor SPSC, callback-anchored
+     150ms freshness in BOTH TrackRuntime & MasterRuntime, DspAnalysisEngine,
+     Catch2/TSan suite (T01..T25, T18-01..13, LRA-01..16, TP-01..07, T24a..d),
+     and mock execution of SH-01..SH-08 wrapper harness.
+  6. [MANDATORY NATIVE MACOS / LOGIC PRO 11] Native arm64 Release build ->
+     auval -v aufx Mdtr MxDr & Mdms MxDr -> Logic Pro 11 regression (Session
+     Groups 1..4, close/reopen, duplicate track, 2 consecutive projects, bypass,
+     loop wrap) & 1..64 track CPU/RAM benchmarks @ 44.1..192 kHz with
+     droppedAudioSamples == 0.
+
+REV 3.2 Audit Verdict:
+  B — READY WITH EXPLICIT TECHNICAL RESERVATIONS.
+  All 6 REV 3.1 technical reservations (Issues A-F) are completely resolved at
+  the specification level. Implementation has NOT been started; Phase 0.3.3
+  sources remain 100% untouched at baseline commit c0a9423a8ff6865d288861754572b57a58e9fdea.
+================================================================================
+END OF REV 3.2 STANDALONE FINAL AUDIT REPORT
+================================================================================
