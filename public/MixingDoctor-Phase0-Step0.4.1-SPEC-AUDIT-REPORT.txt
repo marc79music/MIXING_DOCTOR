@@ -1,0 +1,894 @@
+================================================================================
+MIXING DOCTOR — PHASE 0.4.1 — SPECIFICATION REV 3 (CONSOLIDATED REPORT)
+================================================================================
+Repository : https://github.com/marc79music/MIXING_DOCTOR (branch: main)
+Commit     : c0a9423a8ff6865d288861754572b57a58e9fdea (Phase 0 Step 0.3.3 FINAL)
+Status     : SPECIFICATION ONLY — NO IMPLEMENTATION AUTHORIZED
+Verdict    : B. READY WITH EXPLICIT TECHNICAL RESERVATIONS
+
+Key Corrections Verified in Rev 3 (Corrections A..G) + Decisions OD-1..OD-6:
+- Correction A: LUFS Gating math corrected (10s @ -23 + 20s @ -40 => -23.0643 LUFS,
+  197 blocks @ -40 excluded; 10s @ -23 + 20s @ -36 => -27.3753 LUFS, all 297 kept).
+  Unity-K 1 kHz 0 dBFS peak => -3.7013 LUFS Mono, -0.6910 LUFS Stereo.
+- Correction B: Bash 3.2.57 atomic PIPESTATUS capture PIPE_RESULTS=( "${PIPESTATUS[@]}" ),
+  LOG_DIR pre-flight check, lipo -archs check, exit codes 0/1/2 preserved.
+- Correction C: Playhead SpscAudioRingBuffer uses std::atomic seq_cst on all 5 fields
+  (0 C++20 data races, [atomics.order]/4); real caller defect found in TrackRuntime.cpp:742
+  ((void)ring_.tryReadLatestPlayhead(ph)) to fix in Phase 0.4.1 with bounded retry + cache.
+- Correction D: True Peak uniform 4x (OD-5), verbatim BS.1770-4 Annex 2 Table 4 required,
+  max(SamplePeak, max_p |y_p|) invariant enforced; no compliance claimed before vectors.
+- Correction E: LRA Tech 3342 uses 3.0 s blocks, 100 ms hop, -20 LU gate, P95-P10;
+  0.05 LU histogram documented as O(1)-RAM engineering approximation.
+- Correction F: S3 Hybrid Decimated 6th-order Butterworth LF bank (25..160 Hz, Fs_lf <= 3 kHz)
+  achieves 0 dB @ fc, -3.01 dB @ edges, -18.30 dB @ +/-1/3 oct, -48.78 dB @ +/-1 oct;
+  11x CPU reduction @ 192 kHz; explicitly NOT claimed IEC 61260 Class 1.
+- Correction G: Transient flux parameters explicitly defined + separated into algorithmic vs
+  uncalibrated constants requiring experimental audio-corpus tuning.
+================================================================================
+
+
+================================================================================
+1. REPOSITORY AUDIT (REV 3)
+Source: MixingDoctor/docs/PHASE0_4_1_REPOSITORY_AUDIT_REV3.md
+================================================================================
+
+
+# MIXING DOCTOR — PHASE 0.4.1 REPOSITORY AUDIT (REV 3)
+
+- **Document ID:** `MD-PHASE-0.4.1-AUDIT-REV3`
+- **Baseline Repository:** `https://github.com/marc79music/MIXING_DOCTOR` (`branch: main`)
+- **Baseline Commit:** `c0a9423a8ff6865d288861754572b57a58e9fdea` (`Phase 0 Step 0.3.3 FINAL`)
+- **Authorization Status:** **SPECIFICATION AND AUDIT ONLY — NO IMPLEMENTATION AUTHORIZED**
+
+---
+
+## 1. Established Phase 0.3.3 Baseline (Preserved Inviolate)
+
+The following capabilities were validated on Apple Silicon macOS with Logic Pro 11 at baseline commit `c0a9423a8ff6865d288861754572b57a58e9fdea` and MUST remain free of regressions:
+- Native macOS `arm64` compilation and transactional AUv2 installation (`MIXING DOCTOR TRACK` `aufx/Mdtr/MxDr` and `MIXING DOCTOR MASTER` `aufx/Mdms/MxDr`).
+- Opening, hosting, and processing in Logic Pro 11 with zero plugin latency (`setLatencySamples(0)`) and bit-transparent audio pass-through.
+- `TRACK -> MASTER` UDS communication across simultaneous multi-track instances and Session Groups `1..4`.
+- Project close/reopen persistence, track duplication UID reassignment, and multi-project isolation.
+
+---
+
+## 2. File-by-File Baseline Architecture Inventory
+
+- **Build & Packaging:** `CMakeLists.txt` (C++20, `MixingDoctorCore`), `cmake/FetchJuce.cmake` (JUCE 9.0.6), `plugins/CMakeLists.txt`, `tests/CMakeLists.txt`, `resources/au_components_manifest.json`.
+- **Core Library (`core/include/md/`, `core/src/`):**
+  - `Protocol.hpp` — Wire protocol v1 (`kProtocolVersion = 1`, `PacketHeader` 16 B, `TrackFeaturePayloadV1` 112 B).
+  - `RuntimeLifecycle.hpp`, `PluginStateController.hpp`, `Uuid.{hpp,cpp}`
+  - `SpscAudioRingBuffer.hpp` — Planar 2-channel SPSC ring buffer (`kMaxChannels = 2`, `kMaxCapacityFrames = 4,194,304`), drop-newest overflow (`droppedSamples_`), and atomic `PlayheadSnapshot` seqlock.
+  - `BasicAnalyzer.{hpp,cpp}` — Worker-thread Phase 0 DSP (`rmsDb[2]`, `peakDb[2]`, `bandEnergyDb[8]`, `SpectralState`, `nonFiniteSampleCount`).
+  - `ITelemetryTransport.hpp`, `UdsTransport.{hpp,cpp}`, `SessionRegistry.{hpp,cpp}`
+  - `TrackRuntime.{hpp,cpp}`, `MasterRuntime.{hpp,cpp}`
+- **Plugins (`plugins/`):** `common/MixingDoctorPluginUtils.hpp`, `common/MixingDoctorUi.hpp`, `track/TrackPluginProcessor.{hpp,cpp}`, `track/TrackPluginEditor.{hpp,cpp}`, `master/MasterPluginProcessor.{hpp,cpp}`, `master/MasterPluginEditor.{hpp,cpp}`.
+- **Scripts (`scripts/`):** `build_step0_3.sh`, `install_step0_3.sh`, `uninstall_step0_3.sh`, `package_zip.sh`.
+
+---
+
+## 3. Formal Audit of Playhead Snapshot C++20 Memory Model (Correction C)
+
+### 3.1 Exact Baseline Code Inspection
+Audited files: `core/include/md/SpscAudioRingBuffer.hpp` (lines 16–22, 42–50, 75–90, 112–162, 205–286), `core/src/TrackRuntime.cpp` (lines 502–577, 732–745), `core/src/MasterRuntime.cpp` (lines 212–282), `plugins/common/MixingDoctorPluginUtils.hpp` (lines 26–44), `tests/test_playhead_snapshot.cpp`.
+
+1. **Payload Declaration (`SpscAudioRingBuffer.hpp:16-22`):**
+   `PlayheadSnapshot` is a local plain value struct (`double dawTimeSec`, `double bpm`, `uint64_t steadyTimestampNs`, `bool isPlaying`, `bool dawTimeValid`). It is NEVER shared directly across threads.
+2. **Shared Storage Inside `SpscAudioRingBuffer` (`SpscAudioRingBuffer.hpp:281-285`):**
+   Every concurrent shared field is an independent `std::atomic` verified `is_always_lock_free`:
+   - `alignas(64) std::atomic<uint64_t> playheadSeq_{0};`
+   - `std::atomic<uint64_t> playheadDawTimeBits_{0};`
+   - `std::atomic<uint64_t> playheadBpmBits_{0};`
+   - `std::atomic<uint64_t> playheadSteadyNs_{0};`
+   - `std::atomic<uint8_t> playheadFlags_{0};`
+3. **Writer (`updatePlayheadLockFree`, lines 260–270):**
+   Single-producer (audio callback thread under `audioGate_`):
+   - `s = playheadSeq_.load(relaxed)`
+   - `playheadSeq_.store(s + 1, seq_cst)` (odd)
+   - 4 `seq_cst` atomic payload stores (`dawTimeBits`, `bpmBits`, `steadyNs`, `flags`)
+   - `playheadSeq_.store(s + 2, seq_cst)` (even)
+4. **Reader (`tryReadLatestPlayhead`, lines 231–250):**
+   Single-consumer (`TrackRuntime::workerLoop()`):
+   - `s1 = playheadSeq_.load(seq_cst)`; if `(s1 & 1) != 0` return `false`.
+   - 4 `seq_cst` atomic payload loads into thread-local `copy`.
+   - `s2 = playheadSeq_.load(seq_cst)`; if `s1 != s2` return `false`.
+   - `out = copy`; return `true`.
+
+### 3.2 Direct Answers to the 6 Formal Questions
+1. **Are the shared payload fields atomic or non-atomic?**
+   All 5 shared memory locations (`playheadSeq_` and the 4 payload atomics) are `std::atomic` (`is_always_lock_free == true`). Only thread-local copies (`PlayheadSnapshot`) are non-atomic.
+2. **Does a data race exist under the C++20 memory model?**
+   **[1. Mathematically established]** **No.** Under C++20 `[intro.races]/21`, two conflicting accesses constitute a data race only if at least one is non-atomic and neither happens-before the other. Because all shared accesses are `std::atomic` operations, there is no C++20 data race and no Undefined Behavior.
+3. **Is the code defined by the C++20 standard or does it rely on a hardware hypothesis?**
+   **[1. Mathematically established]** It is defined by C++20 `[atomics.order]/3–4` (single total modification/coherence order $S$ of `seq_cst` operations): if `s1 == s2 == 2m` without a full $2^{63}$-cycle `uint64_t` wraparound between `s1` and `s2`, every payload read in $S$ sits strictly between $W_m.\text{payload}$ and $W_{m+1}.\text{odd}$ and therefore must read cycle $m$'s exact stored values by coherence-ordered-before. Only the practical impossibility of $2^{63}$ calls occurring during a single `tryReadLatestPlayhead()` read (impossible over any hardware lifetime) is a time-bounded assumption rather than a hardware-ordering assumption.
+4. **Is `std::memory_order_seq_cst` sufficient?**
+   Yes — *precisely because* the shared payload slots themselves were converted to `std::atomic` in Step 0.3.3. If they had remained non-atomic `double`/`uint64_t` fields, `seq_cst` on `playheadSeq_` alone would STILL have been a C++20 data race (undefined behavior).
+5. **Can the existing TSan test (`test_playhead_snapshot`) prove absence of data races?**
+   **No.** Dynamic execution under ThreadSanitizer verifies only the observed schedules/interleavings during the test run (`0` races observed across 400k iterations), whereas formal race freedom comes from C++20 `[intro.races]/21` and `[atomics.order]/4`.
+6. **Concrete Caller Defect Discovered in `TrackRuntime.cpp:742`:**
+   `TrackRuntime.cpp:742` calls:
+   ```cpp
+   PlayheadSnapshot ph{};
+   ...
+   (void)ring_.tryReadLatestPlayhead(ph);
+   ```
+   When `tryReadLatestPlayhead(ph)` returns `false` (contention during an odd sequence), `(void)` discards the failure and passes a **zero-initialized `PlayheadSnapshot{}`** (`isPlaying = false`, `dawTimeSec = 0.0`, `dawTimeValid = false`) to `updateSnapshotFromResult()` and `sendFeatureFrame()`! Under `OD-2`, this would spuriously pause `I`/`LRA` accumulation for a 66 ms tick whenever a concurrent audio block happens to overlap the worker read.
+
+### 3.3 Synchronization Architecture Comparison & Decision
+| Mechanism | C++20 Formal Soundness | Progress Guarantees | ARM64 Apple Silicon Cost | RT Safety (0 alloc / 0 lock) | Compatibility |
+|---|---|---|---|---|---|
+| **Option M1: Existing Atomic `seq_cst` Seqlock + Caller Fix** (`bounded retry` + `lastValidPlayhead_` cache in `TrackRuntime`) | **[1. Mathematically established]** Sound (`[atomics.order]/4`, all fields `std::atomic`) | Writer: **wait-free** (6 `seq_cst` stores, no loops). Reader: **lock-free** (not wait-free; retries on odd/changed seq) | 6 `STLR` stores per `processBlock` (~10–20 ns; **[4. Not yet benchmarked]**) | Yes | 0 changes to validated `SpscAudioRingBuffer.hpp` |
+| **Option M2: 3-Slot Wait-Free Triple Buffer** (`3 x PlayheadSnapshot` non-atomic + `atomic<uint8_t>` `exchange(acq_rel)`) | **[1. Mathematically established]** Sound under pure `acquire`/`release` happens-before (`[atomics.order]`) | Writer: **wait-free**. Reader: **wait-free** (zero retries) | 1 `SWPALB`/`LDXR-STXR` per `processBlock` + non-atomic struct write (~32 B) | Yes | Adds ~96 B and requires modifying `SpscAudioRingBuffer.hpp` |
+
+- **Rev 3 Technical Decision & Validation Condition:**
+  - **[3. Proposed engineering choice]** Retain the Phase 0.3.3 `SpscAudioRingBuffer` atomic `seq_cst` seqlock (preserving validated 0.3.3 code) AND fix `TrackRuntime.cpp:742` in Phase 0.4.1 by performing a bounded retry (e.g., up to 4 attempts) and falling back to `lastValidPlayhead_` if still `false` so `isPlaying` never glitches to `false`.
+  - **Validation condition:** Verify under `-fsanitize=thread` and `-O3` that `test_playhead_snapshot` plus a new `TrackRuntime` contention test never observe `isPlaying` spurious false-drops during continuous playback, and keep `Option M2` (3-slot wait-free triple buffer) as the clean fallback if future profiling shows `seq_cst` overhead at very small buffer sizes (e.g., 32 samples @ 192 kHz).
+
+---
+
+## 4. Confirmed DSP Audit Findings in Phase 0.3.3 Codebase
+
+1. **High-Sample-Rate Band 0 Blindness (`BasicAnalyzer.cpp:11-20, 68-101`, `TrackRuntime.cpp:246`, `MasterRuntime.cpp:179`):**
+   `fftSize_` is hardcoded to `2048`. At `176.4 kHz` (`binHz = 86.13 Hz`) and `192 kHz` (`binHz = 93.75 Hz`), `k = 1 > 60.0 Hz`, so Band 0 `[20, 60) Hz` receives **0 FFT bins** (`-120.0 dBFS` always). **[1. Mathematically established]**
+2. **Variable Metering Window & 0-Sample Drop (`BasicAnalyzer.cpp:178-216`):**
+   `computeResult()` resets `sumSquares_`, `maxAbs_`, and `meterSampleCount_` every ~66 ms worker tick; `meterSampleCount_ == 0` forces `-120.0f` and `isSilent = true`.
+3. **Non-Overlapping FFT (`BasicAnalyzer.cpp:166-172`):**
+   0% overlap (`fftFillPos_ == fftSize_` → reset to 0) misses or attenuates Hann-boundary transients.
+4. **Mono Mirroring Side Effects (`BasicAnalyzer.cpp:157-164`, `TrackRuntime.cpp:924-926,1064-1067`):**
+   Mono blocks mirror ch0 into `sumSquares_[1]`/`maxAbs_[1]`. Phase 0.4.1 LUFS and Stereo MUST check `numChannels` / `frameHadCh1_` directly to prevent `+3.01 LU` mono-sum error and synthetic stereo output.
+5. **TSan Restriction (`std::atomic_thread_fence`):**
+   GCC `-Werror -fsanitize=thread` rejects `std::atomic_thread_fence`. All new DSP modules remain worker-thread-owned under `dspMutex_`.
+6. **Dropped Wire Fields (`Protocol.hpp:74-86`):**
+   `TrackFeaturePayloadV1` (112 B) omits `spectralState` and `nonFiniteSampleCount`; under `OD-4`, V1 remains untouched in Phase 0.4.1 while Phase 0.4.1 metrics are exposed via `AnalysisResult` and local snapshots/tests, with `Protocol V2` deferred to Phase 0.4.2.
+
+
+================================================================================
+2. DSP SPECIFICATION (REV 3)
+Source: MixingDoctor/docs/PHASE0_4_1_DSP_SPECIFICATION_REV3.md
+================================================================================
+
+
+# MIXING DOCTOR — PHASE 0.4.1 DSP SPECIFICATION (REV 3)
+
+- **Document ID:** `MD-PHASE-0.4.1-DSP-REV3`
+- **Baseline Commit:** `c0a9423a8ff6865d288861754572b57a58e9fdea`
+- **Supported Sample Rates:** `44100, 48000, 88200, 96000, 176400, 192000 Hz` (defensive clamp `[8000, 384000]`)
+- **Supported Channels:** Mono (`1`) and Stereo (`2`), including dynamic Stereo ↔ Mono transitions
+- **Status:** **SPECIFICATION ONLY — NO IMPLEMENTATION AUTHORIZED**
+
+### Epistemic Classification Tags
+- `[1. Mathematically established]`
+- `[2. Supported by a published standard]`
+- `[3. Proposed engineering choice]`
+- `[4. Not yet experimentally validated]`
+
+---
+
+## 1. Execution Boundary & Sample Sanitization
+
+- **[3. Proposed engineering choice]** All Phase 0.4.1 DSP executes strictly on the non-real-time worker threads (`TrackRuntime::workerLoop`, `MasterRuntime::workerLoop`) under `dspMutex_`.
+- Audio callback threads (`tapAudioFloat` / `tapAudioDouble`) perform **zero** DSP, **zero** heap allocations, **zero** locks, and maintain **0 samples** of plugin latency (`setLatencySamples(0)`).
+- Every input sample $s$ is sanitized **before** all DSP blocks (`if (!std::isfinite(s)) { ++nonFiniteSampleCount; s = 0.0f; }`) so `NaN` / `±Inf` never poison IIR/FIR/FFT state.
+- Stateful IIR filters (K-weighting and Low-Frequency Butterworth bank) execute in IEEE-754 `double` precision using Direct Form II Transposed to prevent pole quantization drift and limit cycles at `192 kHz`.
+
+---
+
+## 2. Metric A & Metric B — RMS, Momentary RMS, and Sample Peak
+
+- **Frame RMS (`[1. Mathematically established]`):** For $N > 0$ drained samples on channel $c \in \{0, 1\}$:
+  $$P_c = \frac{1}{N}\sum_{i=0}^{N-1} x_c[i]^2, \qquad \text{rmsDb}[c] = \max\!\left(-120.0,\; 10\log_{10}(\max(P_c, 10^{-12}))\right)$$
+- **Momentary 400 ms Sliding RMS (`[3. Proposed engineering choice]`):** Four $100\text{ ms}$ sub-block energy slots ($N_{\text{step}} = \text{round}(0.100 \cdot F_s)$) yield `momentaryRmsDb[2]` free of 66 ms worker-tick jitter.
+- **Sample Peak (`[1. Mathematically established]`):**
+  $$\text{pk}_c = \max_{0 \le i < N} |x_c[i]|, \qquad \text{peakDb}[c] = \max\!\left(-120.0,\; 20\log_{10}(\max(\text{pk}_c, 10^{-6}))\right)$$
+- **Mono handling:** Compute channel `0` only; retain `rmsDb[1] = rmsDb[0]` and `peakDb[1] = peakDb[0]` strictly as dual-mono UI display copies while `numChannels == 1` preserves true mono semantics.
+
+---
+
+## 3. Metric C — True Peak (Correction D — Revalidated)
+
+- **[2. Supported by a published standard]** ITU-R BS.1770-4 Annex 2 specifies estimating continuous-time inter-sample peaks (`dBTP`) using a 4x oversampling polyphase FIR interpolator (48 coefficients across 4 polyphase branches, 12 taps per phase).
+- **[3. Proposed engineering choice — Uniform 4x Default (`OD-5`)]** Apply uniform **4x oversampling at all supported sample rates (`44.1..192 kHz`)** initially. Claims that `samplePeak == truePeak` at `176.4/192 kHz` or that `1x/2x` is sufficient are explicitly **rejected** because signals containing energy near $F_s/4..F_s/2$ still exhibit inter-sample overshoot (e.g., $+3.01\text{ dB}$ at $F_s/4, 45^\circ$ phase) at any sample rate (`[1. Mathematically established]`).
+
+### 3.1 Coefficient Sourcing, Phase Indexing, and Integer-Sample Phase
+- **Coefficient Source:** The implementation MUST transcribe verbatim the **48 published coefficients from ITU-R BS.1770-4 Annex 2, Table 4** (`12` taps × `4` polyphase branches $p \in \{0, 1, 2, 3\}$), NOT invent coefficients or rely solely on branch sum = 1.0 (`DC` unity is necessary but insufficient to validate stopband attenuation and passband ripple).
+- **Order & Indexing Convention:** For input history $x[n - k]$ ($k = 0 \dots 11$), polyphase branch $p \in \{0,1,2,3\}$ computes:
+  $$y_p[n] = \sum_{k=0}^{11} h_p[k]\, x[n - k]$$
+  where $h_p[k] = H[4k + p]$ (or the exact reversed convolution order verified directly against Table 4 impulse response symmetry).
+- **Important Correction on Phase 0 & Even-Length 48-Tap Symmetry:**
+  - Do **not** assume a symmetric 48-tap FIR filter has an exact integer-delay unit-impulse branch `[0,...,1,...,0]`. A symmetric 48-tap prototype ($h[n] = h[47-n]$) has group delay $23.5$ oversampled samples ($5.875$ input samples), meaning fractional phase offsets apply across branches, OR if Table 4 uses a 48-tap asymmetric/zero-padded Nyquist layout, Phase 0's exact taps MUST be checked directly against the published Table 4 text during implementation.
+  - **Mandatory Invariant Safeguard (`[1. Mathematically established]`):** Because `TruePeak >= SamplePeak` must hold universally regardless of phase-grid alignment, the detector MUST compute:
+    $$\text{truePeakLinear}_c = \max\!\left(\max_{0 \le i < N} |x_c[i]|,\; \max_{0 \le i < N, \, p \in \{0..3\}} |y_{c,p}[i]|\right)$$
+    $$\text{truePeakDb}[c] = \max\!\left(-120.0,\; 20\log_{10}(\max(\text{truePeakLinear}_c, 10^{-6}))\right)$$
+- **Group Delay, Startup, End-of-Stream, Reset, and Discontinuities:**
+  - Filter delay is $\approx 5.875\text{..}6.0$ input samples ($\sim 0.125\text{ ms}$ @ 48 kHz; $\sim 0.031\text{ ms}$ @ 192 kHz) — strictly on the worker thread (**0 audio latency**).
+  - Delay lines (`12` samples per channel, doubled to `24` for wrap-free reads) are zero-initialized in `prepare()` and `reset()`.
+  - Because zero-padded startup on a non-zero step ($0 \to +1.0$) represents a discontinuous signal, Gibbs overshoot ($\approx +0.8\text{..}+1.5\text{ dBTP}$) is physically expected.
+  - On end-of-stream flush (tests/offline tail), optionally push 12 trailing zeros to observe full impulse tail; during continuous streaming, delay state carries across normal blocks.
+  - On SPSC ring-buffer drop discontinuity (`droppedAudioSamples` delta $> 0$), zero the FIR delay lines to prevent bogus interpolation spikes across missing audio.
+- **[4. Not yet experimentally validated]** No ITU-R BS.1770-4 Annex 2 compliance is claimed until verbatim Table 4 coefficients are transcribed and verified against ITU/EBU reference signals across `44.1..192 kHz` (including near-Nyquist and $F_s/4$ inter-sample peaks).
+
+---
+
+## 4. Metric D — Crest Factor
+
+- **[1. Mathematically established]**
+  $$\text{crestSampleDb}[c] = \text{peakDb}[c] - \text{rmsDb}[c], \qquad \text{crestTruePeakDb}[c] = \text{truePeakDb}[c] - \text{rmsDb}[c]$$
+- **[3. Proposed engineering choice]** Validity bit `kValidCrest = 0` when frame is silent (`rmsDb < -70.0f` or `peakDb < -70.0f`), outputting `0.0f` rather than noisy floor differences.
+
+---
+
+## 5. Metric E — Loudness & LRA (Corrections A & E, OD-1, OD-2, OD-6)
+
+### 5.1 K-Weighting Filter (`OD-6`)
+- **[2. Supported by a published standard]** Two cascaded 2nd-order IIR filters in `double` precision Direct Form II Transposed:
+  - **Stage 1 (Acoustic Head Shelf):** $f_0 = 1681.974450955533\text{ Hz}$, $G = +3.999843853973347\text{ dB}$, $Q = 0.7071752369554196$.
+  - **Stage 2 (RLB High-Pass):** $f_0 = 38.13547087602444\text{ Hz}$, $Q = 0.5003270373238773$.
+- **Exact `48 kHz` vs Other Sample Rates (`OD-6`):**
+  - At $F_s = 48000\text{ Hz}$, use exact published ITU-R BS.1770-4 Table 1 & Table 2 coefficients (`b2 = [1.0, -2.0, 1.0]`, unnormalized by $a_0 \approx 1.004995$, $+0.0433\text{ dB}$ passband offset).
+  - For $F_s \in \{44100, 88200, 96000, 176400, 192000\}\text{ Hz}$, compute analytical bilinear coefficients from $(f_0, G, Q, F_s)$ keeping Stage 2 numerator `[1.0, -2.0, 1.0]` for consistency with 48 kHz (`[3. Proposed engineering choice]`).
+  - **[1. Mathematically established]** Analytical magnitude deviation relative to 48 kHz across $50\text{ Hz}\dots 15\text{ kHz}$ is $\le 0.0045\text{ dB}$ @ 44.1 kHz, $\le 0.025\text{ dB}$ @ 96 kHz, and $\le 0.036\text{ dB}$ @ 192 kHz (whereas normalizing Stage 2 by $1/a_0$ shifts 48 kHz by $-0.0433\text{ dB}$).
+  - **[4. Not yet experimentally validated]** Bilinear scaling alone does not prove BS.1770-4 compliance at non-48 kHz rates (especially near $20\text{ kHz}$ warping); EBU/ITU verification at all 6 sample rates is required.
+
+### 5.2 Channel Summation and the `-0.691` Offset (Corrected)
+- **[2. Supported by a published standard]** + **[1. Mathematically established]**
+  $$L_K = -0.691 + 10\log_{10}\!\left(\sum_{i=0}^{C-1} G_i z_i\right), \quad G_0 = 1.0\text{ (Mono)}, \; G_L = G_R = 1.0\text{ (Stereo)}$$
+  BS.1770-4 **sums** channel mean-square powers $z_i$ rather than averaging them. For a $1\text{ kHz}$ sine with peak amplitude $1.0$ ($0\text{ dBFS}$ peak), raw mean square is $z_{\text{raw}} = 0.5$ ($-3.0103\text{ dBFS}$):
+  1. **Under Unity K-Weighting Gain ($|H_K(1\text{ kHz})| = 1.0$, $0\text{ dB}$):**
+     - **Mono ($C=1$):** $L_K = -0.691 + 10\log_{10}(0.5) = -3.7013\text{ LUFS} \approx \mathbf{-3.70\text{ LUFS}}$.
+     - **Stereo dual-mono ($C=2, L=R$):** $L_K = -0.691 + 10\log_{10}(0.5 + 0.5) = -0.6910\text{ LUFS} \approx \mathbf{-0.69\text{ LUFS}}$.
+     - Difference $= +10\log_{10}(2) = +3.0103\text{ LU}$ strictly from 2-channel power summation.
+  2. **Under Full BS.1770-4 K-Weighting Cascade (Stage 1 + Stage 2 @ 48 kHz):**
+     At $997\text{ Hz}$, $|H_K| = +0.6910\text{ dB}$ (Stage 1: $+0.6604\text{ dB}$, Stage 2: $+0.0306\text{ dB}$); at $1000\text{ Hz}$, $|H_K| = +0.6977\text{ dB}$. The `-0.691` offset in BS.1770-4 cancels this $+0.691\text{ dB}$ filter gain:
+     - **$997\text{ Hz}$, $0\text{ dBFS}$ peak:** Mono $= \mathbf{-3.0103\text{ LUFS}}$, Stereo dual-mono $= \mathbf{0.0000\text{ LUFS}}$.
+     - **$1000\text{ Hz}$, $0\text{ dBFS}$ peak:** Mono $= \mathbf{-3.0036\text{ LUFS}}$, Stereo dual-mono $= \mathbf{+0.0067\text{ LUFS}}$.
+  - **Rule:** NEVER introduce arbitrary calibration offsets, and NEVER sum duplicated ch1 on Mono tracks (`numChannels == 1`).
+
+### 5.3 Momentary ($M$), Short-Term ($S$), Integrated ($I$), and `LRA`
+- **Momentary ($M$):** $400\text{ ms}$ sliding window (4 consecutive $100\text{ ms}$ sub-blocks, **$100\text{ ms}$ hop**, 75% overlap). Invalid before $400\text{ ms}$. (`[2. Supported by a published standard]`)
+- **Short-Term ($S$):** $3.0\text{ s}$ sliding window (30 consecutive $100\text{ ms}$ sub-blocks, **$100\text{ ms}$ hop**, 96.7% overlap). Invalid before $3.0\text{ s}$. (`[2. Supported by a published standard]`)
+- **Integrated Loudness ($I$, EBU Tech 3341 / BS.1770-4):** Computed over overlapping $400\text{ ms}$ blocks ($100\text{ ms}$ hop):
+  1. Absolute gate: $J_{\text{abs}} = \{j : l_j > -70.0\text{ LUFS}\}$. If $J_{\text{abs}} = \emptyset$, `kValidLufsIntegrated = 0`.
+  2. Relative threshold: $\Gamma_r = -0.691 + 10\log_{10}\!\left(\frac{1}{|J_{\text{abs}}|}\sum_{j\in J_{\text{abs}}} z_j\right) - 10.0$.
+  3. Relative gate: $J_{\text{rel}} = \{j : l_j > \Gamma_r \land l_j > -70.0\} \implies L_I = -0.691 + 10\log_{10}\!\left(\frac{1}{|J_{\text{rel}}|}\sum_{j\in J_{\text{rel}}} z_j\right)$.
+- **Loudness Range (`LRA`, EBU Tech 3342 — Correction E):**
+  - Distinct from Integrated $I$: operates on **$3.0\text{ s}$ Short-Term blocks** ($100\text{ ms}$ hop, `2.9 s` overlap), NOT $400\text{ ms}$ blocks!
+  - Step 1 (Absolute gate): Retain 3 s blocks $m$ with $L_S[m] \ge -70.0\text{ LUFS}$.
+  - Step 2 (Ungated power & $-20\text{ LU}$ relative gate): Compute ungated mean power $P_{\text{abs}}$ over blocks $\ge -70.0\text{ LUFS}$; $\Gamma_{\text{LRA}} = -0.691 + 10\log_{10}(P_{\text{abs}}) - 20.0$. Keep blocks $L_S[m] \ge \max(-70.0, \Gamma_{\text{LRA}})$.
+  - Step 3 (Percentiles & Definition): Over the sorted gated set $\{L_S\}$ of size $N_{\text{rel}}$, find 10th percentile $L_{10}$ and 95th percentile $L_{95}$ (`index = ceil(p * N_rel) - 1`); $\text{LRA} = L_{95} - L_{10}\text{ (LU)}$.
+  - **Validity on Short Programs & Silence:** `< 3.0 s` active audio produces zero 3 s blocks (`kValidLra = 0`, `LRA = 0.0`). On programs `3.0..10.0 s` with `< 2` gated blocks, `kValidLra = 0`. Silence ($\le -70\text{ LUFS}$) yields no new blocks; prior valid LRA is preserved. Note that EBU Tech 3342 statistical stability assumes programs long enough for meaningful distribution (typically $\ge 10\text{ s}$); short programs (`3..5 s`) have coarse discrete quantile steps.
+- **Fixed-Memory Histogram Approximation & Quantified Error (`[3. Proposed engineering choice]`):**
+  - To guarantee $O(1)$ bounded RAM across multi-hour DAW sessions without dynamic allocations, store `I` ($0.05\text{ LU}$ bins over $[-70.0, +20.0]\text{ LUFS}$, $1800$ bins storing `{uint64_t count, double energySum}`, `28.8 KB`) and `LRA` ($0.05\text{ LU}$ bins, $1800$ bins storing `{uint64_t count, double energySum}`, `28.8 KB`).
+  - **Explicit Approximation Error (`[1. Mathematically established]`):**
+    - Bin quantization error per block on $P_{10}, P_{95}$, and near $\Gamma_r / \Gamma_{\text{LRA}}$ is $\le 0.05\text{ LU}$ on steady/long programs (`err = 0.038 LU` measured analytically on a 30 s 3-level test).
+    - On short programs (`4.0 s`, `11` 3 s blocks), discrete quantile index rounding plus `0.05 LU` bin width can produce up to $\sim 0.20\text{ LU}$ difference vs unbinned `floor`/`ceil` interpolation.
+    - Threshold boundary uncertainty: blocks within $\pm 0.05\text{ LU}$ of $\Gamma_r$ or $\Gamma_{\text{LRA}}$ may flip together if binned by bin center; explicitly documented as an **$O(1)$-memory engineering approximation**, NOT bit-exact unbinned reference Tech 3341/3342 until validated within $\pm 0.1\text{ LU}$ on official EBU vectors.
+- **Scope & Transport Gating (`OD-1`, `OD-2`):**
+  - `OD-1`: Run $M, S, I, \text{LRA}$ on BOTH `TrackRuntime` and `MasterRuntime`.
+  - `OD-2`: Accumulate `I` and `LRA` ONLY when `playhead.isPlaying && !isBypassed`, while keeping `M` and `S` live whenever audio flows. **Consequence of stopping transport:** When `isPlaying` flips `false`, `I` and `LRA` freeze cleanly without resetting; resuming playback continues accumulating, and explicit discontinuity reset of the partial $100\text{ ms}$ step + sliding $400\text{ ms}/3\text{ s}$ ring prevents idle/re-started fade gaps from corrupting the boundary when transport restarts or ring drops occur.
+- **[4. Not yet experimentally validated]** Formal EBU R128 / BS.1770-4 / Tech 3341 / Tech 3342 compliance MUST NOT be claimed until official EBU test vectors pass.
+
+---
+
+## 6. Metric F — Transient Density (Correction G — Operational Definition)
+
+### 6.1 Algorithmic Definition (`[3. Proposed engineering choice]`)
+Executes on the worker thread using the main rate-scaled STFT ($N_{\text{fft}} \in \{2048, 4096, 8192\}$, `hop = N_fft / 4`, periodic Hann window, $\Delta t_{\text{hop}} = 10.67\text{ ms}$ @ 48/96/192 kHz, $11.61\text{ ms}$ @ 44.1/88.2/176.4 kHz):
+1. **Spectrum Normalization:** Let $\overline{P}_m[k]$ be the channel-averaged linear power spectrum normalized by $1 / (N_{\text{fft}} \cdot \sum w^2)$ (`BasicAnalyzer` convention), and $M_m[k] = \sqrt{\overline{P}_m[k]}$ be the RMS magnitude spectrum.
+2. **Active Bins:** Sum over positive bins $k \in [k_{\min}, k_{\max}]$ covering $[40\text{ Hz}, \min(18000\text{ Hz}, 0.45 F_s)]$ ($K_{\text{act}} = k_{\max} - k_{\min} + 1$, e.g., $k \in [2 \dots 768]$ at 48 kHz / 2048, invariant in physical Hz across all 6 sample rates!).
+3. **Log-Compressed Half-Wave Spectral Flux:**
+   $$\text{SF}[m] = \frac{1}{K_{\text{act}}} \sum_{k=k_{\min}}^{k_{\max}} \max\!\Big(0,\; \ln(1 + C\, M_m[k]) - \ln(1 + C\, M_{m-1}[k])\Big)$$
+   where compression constant $C = 100.0$ boosts low-amplitude high-frequency transients (`-40..-12 dBFS`) while compressing steady-state bass.
+4. **Gain-Invariant Local Adaptive Threshold & Noise Gate:**
+   - **Noise Gate:** If STFT frame RMS $<-65.0\text{ dBFS}$ (`silence gate`), reset local peak state, emit `SF_gated = 0`, and skip detection (zero false triggers in silence or `-90 dBFS` dither noise).
+   - **Causal Adaptive Memory (`500 ms` EMA):** $\mu_{\text{SF}}[m] = (1 - \alpha)\,\mu_{\text{SF}}[m-1] + \alpha\,\text{SF}[m]$, with $\alpha = 1 - \exp(-\Delta t_{\text{hop}} / 0.500)$ ($\alpha \approx 0.0211$ @ 48 kHz) initialized to $\text{SF}[0]$ on first non-silent frame.
+   - **Threshold Rule:** An onset is triggered at frame $m$ iff:
+     $$\text{SF}[m] > \max\!\big(\delta_{\text{abs}},\; \lambda \cdot \mu_{\text{SF}}[m-1] + \delta_{\text{floor}}\big)$$
+     AND $\text{SF}[m] \ge \text{SF}[m-1]$ (rising/peak check) AND time since previous onset $\ge T_{\text{refract}} = 50\text{ ms}$ (max rate $20\text{ Hz}$).
+   - **Proposed Initial Parameters (`[3. Proposed engineering choice]`):**
+     - $C = 100.0$
+     - $\delta_{\text{abs}} = 0.025$ (absolute minimum flux floor to reject gentle $+1\text{ dB}$ slow fader rides or soft vibrato)
+     - $\delta_{\text{floor}} = 0.015$ (additive floor above local mean)
+     - $\lambda = 2.4$ (multiplicative adaptive factor; responds to relative attack jumps even under gradual overall track gain changes)
+     - $T_{\text{refract}} = 50\text{ ms}$, rolling density window $= 2.0\text{ s}$.
+   - **Parameters Requiring Experimental Calibration (`[4. Not yet experimentally validated]`):** $C$, $\delta_{\text{abs}}$, $\delta_{\text{floor}}$, $\lambda$, and $T_{\text{refract}}$ have NOT yet been tuned on real acoustic/electronic multi-track mixes and may require adjustment after audio corpus testing.
+5. **Outputs:**
+   - `transientDensityHz`: onsets per second in rolling $2.0\text{ s}$ window (`[0.0, 20.0] Hz`).
+   - `transientStrength`: normalized $\min(1.0, \text{SF}_{\text{peak}} / (\lambda \mu_{\text{SF}} + \delta_{\text{floor}} + 10^{-6}) - 1.0)$ or `[0..1]` peak contrast.
+   - `transientCountDelta`: discrete onset count in current 66 ms feature tick.
+
+### 6.2 Expected Behavior on Synthetic Test Signals
+- **Silence (`-120 dBFS` / `-80 dBFS`):** Gated by `-65 dBFS` noise gate → `0` onsets (`transientDensityHz == 0.0`).
+- **Steady Harmonic Signals (1 kHz sine, static sawtooth/chord):** $\text{SF}[m] \to 0$ after frame 1 → `0` onsets.
+- **Slow Gain Sweep ($+6\text{ dB}$ over $2\text{ s}$ on sine):** Slow frame-to-frame delta $< \delta_{\text{abs}}$ → `0` onsets.
+- **Isolated Transient Impulse ($1\text{ ms}$ burst or exponential-decay kick/snare every $1.0\text{ s}$):** Triggers `1` onset per burst (`transientDensityHz -> 1.0 Hz` during 2 s window, decays to `0` after 2 s of sustain/silence).
+- **Rapid Percussion (`16th notes @ 150 BPM` = $10\text{ Hz}$, `100 ms` spacing $> 50\text{ ms}$ refractory):** Detects `10.0 Hz` cleanly.
+
+---
+
+## 7. Metric G — Stereo Analysis (Unambiguous Definitions)
+
+- **[3. Proposed engineering choice]** Strictly disabled (`kValidStereoBasic = 0`, `kValidStereoCorrelation = 0`, all 4 fields = `0.0f`) when `numChannels == 1` or `!frameHadCh1_`. Mono signals NEVER produce synthetic stereo measurements.
+- **[1. Mathematically established]** Over non-silent stereo samples $L = x_0[i], R = x_1[i]$ ($E_L = \sum L^2$, $E_R = \sum R^2$, $E_{LR} = \sum L R$, $E_M = \frac{1}{2}\sum(L+R)^2$, $E_S = \frac{1}{2}\sum(L-R)^2$, where $E_M + E_S = E_L + E_R$):
+  1. **Phase Correlation (`stereoCorrelation` $\in [-1, +1]$):**
+     $$r = \frac{E_{LR}}{\sqrt{E_L E_R}}$$
+     Requires **both** $E_L > \epsilon$ and $E_R > \epsilon$ (above silence floor). On hard-panned signals ($E_R = 0$), clear `kValidStereoCorrelation = 0` and output `0.0f` (`0/0` undefined).
+  2. **Side-Energy Ratio (`sideEnergyRatio` $\in [0, 1]$):**
+     $$\text{sideEnergyRatio} = \frac{E_S}{E_M + E_S}$$
+     (`0.0` = $L=R$; `0.5` = hard-panned or uncorrelated stereo; `1.0` = $L=-R$).
+  3. **Mid/Side Balance (`midSideBalanceDb` $\in [-60, +60]\text{ dB}$):**
+     $$\text{midSideBalanceDb} = \text{clamp}\!\left(10\log_{10}\!\left(\frac{E_M + 10^{-12}}{E_S + 10^{-12}}\right), -60.0, +60.0\right)$$
+  4. **Left/Right Energy Balance (`lrBalance` $\in [-1, +1]$):**
+     $$\text{lrBalance} = \frac{E_R - E_L}{E_L + E_R}$$
+     (`-1.0` = hard Left; `0.0` = equal L/R energy including $L=-R$; `+1.0` = hard Right).
+
+---
+
+## 8. Metric H — Spectral Analysis & S3 Hybrid Low-Frequency Architecture (Correction F, OD-3)
+
+### 8.1 Why 2048-pt STFT Alone Cannot Resolve Low 1/3-Octave Bands (`[1. Mathematically established]`)
+At `48 kHz / 2048`, $\Delta f = 23.44\text{ Hz}$ (Hann `ENBW = 35.16 Hz`), while ISO 1/3-octave bandwidths are `5.79 Hz` (`25 Hz`), `7.30 Hz` (`31.5 Hz`, **0 bins**), `9.19 Hz` (`40 Hz`, **0 bins**), `11.58 Hz` (`50 Hz`), and `14.59 Hz` (`63 Hz`). Bin interpolation fabricates values from adjacent-bin leakage rather than resolving those bands.
+
+### 8.2 Main STFT Responsibilities (`2048` @ $\le 50\text{k}$, `4096` @ $\le 100\text{k}$, `8192` @ $> 100\text{k}$, `hop = N/4`)
+- Resolves `binHz = 21.53..23.44 Hz` across **all 6 sample rates**, ensuring **2 resolved bins (`~23.4 Hz`, `~46.9 Hz`) inside `[20, 60) Hz`** for the legacy 8-band vector `bandEnergyDb[8]` (fixing Finding A-1).
+- Computes: `bandEnergyDb[8]`, **mid/high 1/3-octave bands (`200 Hz .. 20 kHz`, bands `9..29`)**, **Spectral Flux / Transient Density (Metric F)**, **Spectral Centroid (Hz)**, **Spectral Rolloff (85%, Hz)**, **Spectral Flatness (`[0..1]`)**, and **Spectral Slope (`dB/oct` over `[60 Hz, 16 kHz]`)**.
+- Low-frequency 1/3-octave resolution (`25..160 Hz`, bands `0..8`) is **NOT** attributed to the main STFT.
+
+### 8.3 S3 Hybrid Low-Frequency Multi-Band IIR Filter Bank (`25..160 Hz`, Bands `0..8`)
+- **Architecture (`[3. Proposed engineering choice]`):**
+  1. **Decimation Stage (for sample-rate invariance in CPU, RAM, and pole precision):**
+     Decimate input ($L, R$) by factor $D \in \{16\text{ @ }44.1/48\text{k},\; 32\text{ @ }88.2/96\text{k},\; 64\text{ @ }176.4/192\text{k}\}$ to $F_{s,\text{lf}} \in \{2756.25\text{ Hz}, 3000.0\text{ Hz}\}$ using an **8th-order Butterworth low-pass anti-aliasing filter** (4 cascaded `double` biquads, $-3\text{ dB}$ at $f_c = 300\text{ Hz}$: passband droop $< 0.001\text{ dB}$ at $160\text{ Hz}$ and $< 0.06\text{ dB}$ at $178\text{ Hz}$; $> 96\text{ dB}$ aliasing rejection at $1200\text{ Hz}$).
+  2. **9 Bandpass Filters (`m = -16 .. -8`, `25..160 Hz`):**
+     Exact IEC 61260 base-10 center frequencies $f_c(m) = 1000 \cdot 10^{m/10}$, lower edge $f_1 = f_c \cdot 10^{-1/20}$, upper edge $f_2 = f_c \cdot 10^{+1/20}$:
+     - Band 0 (`25 Hz`): $f_c = 25.12\text{ Hz}$ ($[22.39, 28.18]\text{ Hz}$, $\text{BW} = 5.79\text{ Hz}$)
+     - Band 1 (`31.5 Hz`): $f_c = 31.62\text{ Hz}$ ($[28.18, 35.48]\text{ Hz}$, $\text{BW} = 7.30\text{ Hz}$)
+     - Band 2 (`40 Hz`): $f_c = 39.81\text{ Hz}$ ($[35.48, 44.67]\text{ Hz}$, $\text{BW} = 9.19\text{ Hz}$)
+     - Band 3 (`50 Hz`): $f_c = 50.12\text{ Hz}$ ($[44.67, 56.23]\text{ Hz}$, $\text{BW} = 11.57\text{ Hz}$)
+     - Band 4 (`63 Hz`): $f_c = 63.10\text{ Hz}$ ($[56.23, 70.79]\text{ Hz}$, $\text{BW} = 14.56\text{ Hz}$)
+     - Band 5 (`80 Hz`): $f_c = 79.43\text{ Hz}$ ($[70.79, 89.13]\text{ Hz}$, $\text{BW} = 18.33\text{ Hz}$)
+     - Band 6 (`100 Hz`): $f_c = 100.00\text{ Hz}$ ($[89.13, 112.20]\text{ Hz}$, $\text{BW} = 23.08\text{ Hz}$)
+     - Band 7 (`125 Hz`): $f_c = 125.89\text{ Hz}$ ($[112.20, 141.25]\text{ Hz}$, $\text{BW} = 29.05\text{ Hz}$)
+     - Band 8 (`160 Hz`): $f_c = 158.49\text{ Hz}$ ($[141.25, 177.83]\text{ Hz}$, $\text{BW} = 36.57\text{ Hz}$)
+  3. **Filter Order, Transfer Function, and Coefficients:**
+     **6th-order Butterworth bandpass** per band ($3$ cascaded 2nd-order digital biquad sections transformed bilinearly from a 3rd-order analog Butterworth low-pass prototype $s_k \in \{-1, -\frac{1}{2} \pm j\frac{\sqrt{3}}{2}\}$ mapped via $s \mapsto \frac{s^2 + \Omega_0^2}{B s}$ with prewarped $\Omega_1 = 2 F_{s,\text{lf}}\tan(\pi f_1/F_{s,\text{lf}})$, $\Omega_2 = 2 F_{s,\text{lf}}\tan(\pi f_2/F_{s,\text{lf}})$, $\Omega_0 = \sqrt{\Omega_1\Omega_2}$, $B = \Omega_2 - \Omega_1$, using $s = 2 F_{s,\text{lf}} \frac{1 - z^{-1}}{1 + z^{-1}}$).
+  4. **Normalization:**
+     Normalize overall cascade linear gain so $|H(e^{j 2\pi f_c / F_{s,\text{lf}}})| = 1.0$ ($0.000\text{ dB}$ for sine at $f_c$); note for broadband white/pink noise integration, 3rd-order Butterworth effective noise bandwidth equals $\frac{\pi}{3} \cdot \text{BW}$ ($+0.20\text{ dB}$ relative to ideal brickwall), so specify **0 dB sine peak gain** at $f_c$ and document the $+0.20\text{ dB}$ ENBW correction when aligning bands `0..8` (IIR) to bands `9..29` (STFT) on broadband noise!
+  5. **Verified Amplitude Tolerances & Out-of-Band Attenuation (`[1. Mathematically established]`):**
+     - Center peak at $f_c$: $0.000\text{ dB} \pm 0.01\text{ dB}$ across all 6 sample rates.
+     - Band edges $f_1, f_2$: $-3.01\text{ dB} \pm 0.02\text{ dB}$.
+     - Adjacent center rejection ($\pm 1/3\text{ oct}$): **$-18.30\text{ dB}$**; $\pm 1\text{ oct}$: **$-48.78\text{ dB}$**.
+  6. **Settling Time & Phase Behavior:**
+     - $90\%$ energy step settling time $\tau_{90\%} \approx 2.2 / (\pi \cdot \text{BW})$: from $\sim 121\text{ ms}$ at $25.12\text{ Hz}$ down to $\sim 19\text{ ms}$ at $158.49\text{ Hz}$.
+     - Nonlinear phase (varying group delay near $f_1, f_2$) **does not distort steady-state RMS energy** by Parseval's theorem (`[1. Mathematically established]`), while transient impulse energy smears over the filter's impulse duration.
+  7. **Double-Precision Numerical Stability Across All 6 Sample Rates:**
+     Running after decimation at $F_{s,\text{lf}} \in \{2756.25, 3000\}\text{ Hz}$ keeps $f_c / F_{s,\text{lf}} \ge 0.0083$ (minimum pole distance from unit circle $\approx 0.006$), eliminating all 192 kHz precision hazards in `double` precision (`53`-bit mantissa).
+  8. **Terminology / Standards Disclaimer:**
+     This filter bank is **NOT** claimed to satisfy the IEC 61260 / ANSI S1.11 **Class 1** attenuation mask (which demands steeper skirts such as $\ge 60\text{..}70\text{ dB}$ at $\pm 2\text{ oct}$ and stricter flat-top ripple). It is designated as a **custom 1/3-octave 6th-order Butterworth IIR filter bank** meeting MIXING DOCTOR's stated $\pm 0.02\text{ dB}$ edge / $-18.3\text{ dB}$ adjacent / $-48.8\text{ dB}$ octave tolerances.
+
+
+================================================================================
+3. PROTOCOL V2 PROPOSAL (OUT OF SCOPE 0.4.1 - OD-4)
+Source: MixingDoctor/docs/PHASE0_4_1_PROTOCOL_V2_PROPOSAL.md
+================================================================================
+
+
+# MIXING DOCTOR — PROTOCOL V2 PROPOSAL (SPECIFICATION CONSISTENCY ONLY)
+
+- **Document ID:** `MD-PHASE-0.4.1-PROTOV2-REV3`
+- **Phase 0.4.1 Scope Status:** **OUT OF SCOPE for Phase 0.4.1 (`OD-4` Option A).** Protocol V1 (`kProtocolVersion = 1`, `TrackFeaturePayloadV1` = 112 bytes) remains strictly untouched in Phase 0.4.1. This document defines the Phase 0.4.2 wire layout consistently with Phase 0.4.1 metrics.
+
+---
+
+## 1. Versioning & Coexistence Strategy (`OD-4`)
+
+- Keep `kProtocolVersion = 1u` and all existing V1 structures (`16 B` `PacketHeader`, `120 B` `Register`, `104 B` `MetadataUpdate`, `112 B` `FeatureFrame`, `48 B` `MasterControlAck`, `32 B` `Heartbeat`).
+- In Phase 0.4.2, introduce `kProtocolVersionV2 = 2u` and `TrackFeaturePayloadV2` (`alignas(8)`, `std::is_trivially_copyable_v`, `<= kMaxPacketPayloadBytes` = `4096 B`) so `SessionRegistry::handlePacket` dispatches safely on `packet.header.protocolVersion`.
+
+---
+
+## 2. Corrected `TrackFeaturePayloadV2` Layout (`336 Bytes`, Exact Offset Arithmetic)
+
+All metric names match `PHASE0_4_1_DSP_SPECIFICATION_REV3.md` verbatim (`[1. Mathematically established]`):
+
+| Offset | Size (B) | Type | Field |
+|---|---|---|---|
+| `0` | `16` | `uint8_t[16]` | `runtimeInstanceId` |
+| `16` | `16` | `uint8_t[16]` | `persistentTrackUid` |
+| `32` | `8` | `uint64_t` | `steadyTimestampNs` |
+| `40` | `8` | `double` | `dawTimeSec` |
+| `48` | `8` | `uint64_t` | `droppedAudioSamples` |
+| `56` | `8` | `uint64_t` | `nonFiniteSampleCount` |
+| `64` | `4` | `uint32_t` | `sampleRate` |
+| `68` | `4` | `uint32_t` | `featureValidityMask` |
+| `72` | `2` | `uint16_t` | `numChannels` |
+| `74` | `2` | `uint16_t` | `flags` (`FeatureFlags`) |
+| `76` | `1` | `uint8_t` | `spectralState` (`0..3`) |
+| `77` | `1` | `uint8_t` | `oversamplingFactor` (`4`) |
+| `78` | `2` | `uint16_t` | `transientCountDelta` |
+| `80` | `8` | `float[2]` | `rmsDb` |
+| `88` | `8` | `float[2]` | `peakDb` |
+| `96` | `8` | `float[2]` | `truePeakDb` |
+| `104` | `8` | `float[2]` | `crestSampleDb` |
+| `112` | `8` | `float[2]` | `crestTruePeakDb` |
+| `120` | `4` | `float` | `lufsMomentary` |
+| `124` | `4` | `float` | `lufsShortTerm` |
+| `128` | `4` | `float` | `lufsIntegrated` |
+| `132` | `4` | `float` | `loudnessRangeLu` |
+| `136` | `4` | `float` | `transientDensityHz` |
+| `140` | `4` | `float` | `transientStrength` |
+| `144` | `4` | `float` | `stereoCorrelation` |
+| `148` | `4` | `float` | `sideEnergyRatio` |
+| `152` | `4` | `float` | `midSideBalanceDb` |
+| `156` | `4` | `float` | `lrBalance` |
+| `160` | `4` | `float` | `spectralCentroidHz` |
+| `164` | `4` | `float` | `spectralRolloffHz` |
+| `168` | `4` | `float` | `spectralFlatness` |
+| `172` | `4` | `float` | `spectralSlopeDbPerOct` |
+| `176` | `32` | `float[8]` | `bandEnergyDb` |
+| `208` | `120` | `float[30]` | `oneThirdBandDb` (`0..8` from S3 LF IIR, `9..29` from STFT) |
+| `328` | `8` | `float[2]` | `momentaryRmsDb` |
+
+- **Total Payload Size:** `328 + 8 =` **`336 bytes`** (`336 % 8 == 0`, zero implicit padding).
+- **Total UDS Wire Packet Size (`PacketHeader` 16 B + Payload 336 B):** **`352 bytes`**.
+
+### Recalculated 64-Track @ 15 Hz UDS Bandwidth (`[1. Mathematically established]`)
+- **Payload only:** $64 \times 15 \times 336\text{ B} = \mathbf{322,560\text{ B/s}}$ (`315.0 KiB/s` $\approx 0.323\text{ MB/s}$).
+- **Full wire frames ($352\text{ B}$):** $64 \times 15 \times 352\text{ B} = \mathbf{337,920\text{ B/s}}$ (`330.0 KiB/s` $\approx 0.338\text{ MB/s} \approx 2.70\text{ Mbps}$).
+
+---
+
+## 3. `FeatureValidityFlags` (`uint32_t`) & Registry Validation
+
+- `kValidRmsPeak = 1u << 0`
+- `kValidTruePeak = 1u << 1`
+- `kValidCrest = 1u << 2`
+- `kValidLufsMomentary = 1u << 3`
+- `kValidLufsShortTerm = 1u << 4`
+- `kValidLufsIntegrated = 1u << 5`
+- `kValidLra = 1u << 6`
+- `kValidTransients = 1u << 7`
+- `kValidStereoBasic = 1u << 8` (`sideEnergyRatio`, `midSideBalanceDb`, `lrBalance`; `0` on Mono or silence)
+- `kValidStereoCorrelation = 1u << 9` (also requires $E_L > \epsilon \land E_R > \epsilon$, `0` on hard-pan or Mono)
+- `kValidSpectrum = 1u << 10`
+- `kValidLowFreqBands = 1u << 11` (S3 `25..160 Hz` filter bank active/settled)
+- `kSpectrumFresh = 1u << 12`
+- `kAudioDiscontinuity = 1u << 13`
+
+In Phase 0.4.2, `SessionRegistry` will validate `std::isfinite` on every float, explicit bounds per field (`[-200, +120]` dB, `[-120, +40]` LUFS, `[0, +120]` LRA, `[-1, +1]` correlation/balance, `[0, 1]` sideEnergyRatio/flatness, `spectralState <= 3`, `oversamplingFactor == 4`, `~kAllValidMask == 0`) prior to mutating `TrackEntry`.
+
+
+================================================================================
+4. PERFORMANCE & MEMORY BUDGET (REV 3)
+Source: MixingDoctor/docs/PHASE0_4_1_PERFORMANCE_BUDGET_REV3.md
+================================================================================
+
+
+# MIXING DOCTOR — PHASE 0.4.1 PERFORMANCE & MEMORY BUDGET (REV 3)
+
+- **Document ID:** `MD-PHASE-0.4.1-PERF-REV3`
+- **Baseline Commit:** `c0a9423a8ff6865d288861754572b57a58e9fdea`
+- **Target Hardware:** Apple Silicon macOS (M1 Pro benchmark target post-implementation)
+
+Each quantity below is strictly separated into:
+- **(A) Mathematically Calculated**
+- **(B) Theoretical Estimate**
+- **(C) Empirically Measured** *(Note: NO Phase 0.4.1 DSP measurements exist yet.)*
+
+---
+
+## 1. Audio Thread Budget (Real-Time Callback)
+
+- **(A) Mathematically Calculated / Architecture Invariant:**
+  - Additional instructions vs Phase 0.3.3: **0**.
+  - Heap allocations: **0 bytes**.
+  - Mutex locks / syscalls: **0**.
+  - Added latency: **0 samples** (`setLatencySamples(0)`).
+
+---
+
+## 2. Preallocated Worker RAM per Stereo Plugin Instance **(A) Mathematically Calculated**
+
+Zero dynamic heap allocations occur inside `pushSamples()` or `computeResult()`. All buffers below are sized once in `prepare()`:
+
+| Component | @ 44.1 / 48 kHz | @ 88.2 / 96 kHz | @ 176.4 / 192 kHz |
+|---|---|---|---|
+| Existing SPSC Ring (`max(2*Fs, 8*blk, 16384)` pow2 × 2 ch × 4 B) | `1,048,576 B` (`1.0 MiB`) | `2,097,152 B` (`2.0 MiB`) | `4,194,304 B` (`4.0 MiB`) |
+| Uniform 4x True Peak (2 ch × 24 × 8 B `double` delay lines) | `384 B` | `384 B` | `384 B` |
+| K-Weighting (`4` biquads × `2` `double` states) + 30×100 ms steps | `~1 KB` | `~1 KB` | `~1 KB` |
+| `I` & `LRA` `0.05 LU` Histograms (`2 × 1800 × 16 B`) | `57,600 B` (`56.3 KiB`) | `57,600 B` (`56.3 KiB`) | `57,600 B` (`56.3 KiB`) |
+| Main STFT (`2×N×4` ch + `N×4` win + `N×8` complex + `(N/2)×4` prevMag + maps) | `~57,344 B` (`56 KiB`, `N=2048`) | `~114,688 B` (`112 KiB`, `N=4096`) | `~229,376 B` (`224 KiB`, `N=8192`) |
+| S3 Decimated LF Bank (2 ch × `(4 LPF + 9×3 BPF)` `double` biquad states) | `992 B` | `992 B` | `992 B` |
+| **Total NEW Phase 0.4.1 DSP RAM / Stereo Instance** | **`~117 KiB`** | **`~173 KiB`** | **`~285 KiB`** |
+| **64-Track Aggregate NEW DSP RAM** | **`~7.3 MiB`** | **`~10.8 MiB`** | **`~17.8 MiB`** |
+
+---
+
+## 3. Exact Arithmetic Operations per Second (Stereo Instance) **(A) Mathematically Calculated**
+
+Assumptions for exact MAC counting (1 MAC = 1 multiply + 1 accumulate; DF-II-T biquad = 5 MACs/sample/channel):
+- **Uniform 4x True Peak:** 48 taps/sample/channel (4 phases × 12 MACs) → `2 ch × 48 = 96 MACs/frame`.
+- **K-Weighting:** 2 biquads × 5 MACs × 2 ch = `20 MACs/frame`.
+- **S3 Decimated LF Filter Bank:**
+  - Anti-alias 8th-order Butterworth LPF (4 biquads × 5 MACs × 2 ch) = `40 MACs/frame`.
+  - 9 bands × 3 biquads × 5 MACs × 2 ch at $F_{s,\text{lf}} = F_s / D \le 3000\text{ Hz}$ ($D \in \{16, 32, 64\}$) = `270 × 3000 = 0.81M MAC/s` constant across ALL sample rates!
+  - *(Comparison if run undecimated at 192 kHz: `270 × 192,000 = 51.84M MAC/s` — decimation achieves a **~11x reduction** at 192 kHz.)*
+- **Main STFT (`hop = N/4`, packed real $L + iR$ in 1 complex radix-2 FFT):**
+  - Radix-2 butterfly flops $\approx 5 N \log_2 N$ real flops/frame ($\approx 2.5 N \log_2 N$ MAC-equivalents) + Hann multiply/unpack $\approx 6 N$. Executed `Fs / (N/4)` times/sec.
+- **RMS / Peak / Stereo / Sanitization:** ~12 ops/frame (`0.58M ops/s` @ 48k, `2.30M ops/s` @ 192k).
+
+| Sample Rate (`Hz`) | Main `N_fft` | True Peak (`4x`) | K-Weight | S3 LF (Decimated) | Main STFT (Packed) | Total (1 Stereo Track) | **64 Tracks Aggregate** |
+|---|---|---|---|---|---|---|---|
+| `44,100` | `2048` | `4.23M` | `0.88M` | `1.76M + 0.74M = 2.50M` | `4.85M` | **`12.46M MAC/s`** | **`0.80 GMAC/s`** |
+| `48,000` | `2048` | `4.61M` | `0.96M` | `1.92M + 0.81M = 2.73M` | `5.28M` | **`13.58M MAC/s`** | **`0.87 GMAC/s`** |
+| `88,200` | `4096` | `8.47M` | `1.76M` | `3.53M + 0.74M = 4.27M` | `10.58M` | **`25.08M MAC/s`** | **`1.61 GMAC/s`** |
+| `96,000` | `4096` | `9.22M` | `1.92M` | `3.84M + 0.81M = 4.65M` | `11.52M` | **`27.31M MAC/s`** | **`1.75 GMAC/s`** |
+| `176,400` | `8192` | `16.93M` | `3.53M` | `7.06M + 0.74M = 7.80M` | `22.93M` | **`51.19M MAC/s`** | **`3.28 GMAC/s`** |
+| `192,000` | `8192` | `18.43M` | `3.84M` | `7.68M + 0.81M = 8.49M` | `24.96M` | **`55.72M MAC/s`** | **`3.57 GMAC/s`** |
+
+---
+
+## 4. Theoretical CPU Load Estimates **(B) Theoretical Estimate**
+
+- Assuming conservative non-vectorized scalar execution (~`3–5 GMAC/s` single-core throughput on modern Apple Silicon M1 Pro P-cores, or faster with NEON):
+  - **1 Stereo Track @ 48 kHz (`13.58M MAC/s`):** ~`0.3%–0.5%` of 1 core.
+  - **64 Tracks @ 48 kHz (`0.87 GMAC/s`):** ~`18%–29%` of 1 core equivalent (~`2.5%–4.5%` across 8–10 cores).
+  - **64 Tracks @ 192 kHz (`3.57 GMAC/s`):** ~`75%–120%` of 1 core equivalent (~`10%–18%` total multi-core CPU).
+- *Explicit Caveat:* Cache misses, branch mispredictions, `log10`/`ln` transcendentals, and thread wake-up overhead are **not** captured by MAC counts alone.
+
+---
+
+## 5. Planned Measurements **(C) Empirically Measured — NOT YET EXECUTED**
+
+Post-implementation verification plan:
+1. Linux `g++ -O3` microbenchmark measuring `ns/sample` across 1 and 64 simulated tracks at `44.1..192 kHz`.
+2. User's **Apple Silicon M1 Pro (macOS, Logic Pro 11)** benchmark: CPU meter & Activity Monitor / `powermetrics` across 1, 16, 32, and 64 `TRACK` + `MASTER` instances at `48 kHz`, `96 kHz`, and `192 kHz`, verifying zero audio dropouts (`droppedAudioSamples == 0`).
+
+
+================================================================================
+5. TEST PLAN (REV 3)
+Source: MixingDoctor/docs/PHASE0_4_1_TEST_PLAN_REV3.md
+================================================================================
+
+
+# MIXING DOCTOR — PHASE 0.4.1 TEST PLAN (REV 3)
+
+- **Document ID:** `MD-PHASE-0.4.1-TESTS-REV3`
+- **Baseline Commit:** `c0a9423a8ff6865d288861754572b57a58e9fdea`
+- **Status:** **SPECIFICATION ONLY — NO TESTS MODIFIED OR EXECUTED FOR 0.4.1**
+- **Supported Sample Rates:** `44100, 48000, 88200, 96000, 176400, 192000 Hz`
+- **Supported Channels:** Mono (`1`) and Stereo (`2`), plus dynamic Mono ↔ Stereo switches
+
+Each test specifies **Input**, **Expected Result**, **Tolerance**, **Pass Criterion**, and **Evidence Level** (`[calcul]`, `[standard]`, `[expérimentation]`). **Zero new Phase 0.4.1 tests have been written or executed.**
+
+---
+
+## 1. Metric A & B — RMS, Momentary RMS, Sample Peak
+
+| ID | Test Name | Sample Rates | Input Signal | Expected Result | Tolerance | Pass Criterion | Evidence |
+|---|---|---|---|---|---|---|---|
+| `T01` | Silence Floor & Flags | All 6 | 2.0 s zeros (`0.0f`) Mono & Stereo | `rmsDb[c] = -120.0`, `peakDb[c] = -120.0`, `momentaryRmsDb[c] = -120.0`, `isSilent = true` | `±0.001 dB` | Exact floor & no NaN/Inf | `[calcul]` |
+| `T02` | Mono 1 kHz 0 dBFS Peak Sine | All 6 | 1.0 s 1 kHz sine, amp `1.0`, `ch = 1` | `rmsDb[0] = -3.0103 dBFS`, `peakDb[0] = 0.000 dBFS`, `numChannels = 1` | `rms ±0.01 dB`, `pk ±0.005 dB` | Exact theoretical RMS/Peak; no stereo validity | `[calcul]` |
+| `T03` | Stereo Dual-Mono 1 kHz Sine | All 6 | 1.0 s 1 kHz sine, amp `1.0`, `L = R` | `rmsDb = [-3.0103, -3.0103]`, `peakDb = [0.000, 0.000]` | `rms ±0.01 dB`, `pk ±0.005 dB` | Identical L/R meters | `[calcul]` |
+| `T04` | Momentary 400 ms Sliding RMS | `48k, 96k, 192k` | 1 kHz `-12 dBFS` RMS burst fed in uneven `25..95 ms` chunks | `momentaryRmsDb` stabilizes at `-12.00 dBFS` after 400 ms across uneven drain chunks | `±0.05 dB` | Independent of 66 ms worker jitter | `[calcul]` |
+
+---
+
+## 2. Metric C — True Peak (Uniform 4x `OD-5`, BS.1770-4 Annex 2)
+
+| ID | Test Name | Sample Rates | Input Signal | Expected Result | Tolerance | Pass Criterion | Evidence |
+|---|---|---|---|---|---|---|---|
+| `T05` | Quarter-Rate $45^\circ$ Inter-Sample Peak | **All 6 (`44.1..192k`)** | $x[n] = \sin(2\pi \frac{1}{4} n + \frac{\pi}{4})$ (`pk = 0.707107 = -3.01 dBFS`) | `peakDb ≈ -3.01 dBFS`, `truePeakDb ≈ 0.00 dBTP` (`+3.01 dB` inter-sample overshoot recovered at 44.1k AND 192k) | `±0.15 dBTP` | `truePeakDb > peakDb + 2.85 dB` at all 6 rates | `[calcul]` / `[standard]` |
+| `T06` | Near-Nyquist High-Freq Stress | All 6 | $f = 0.42 F_s$, peak `0.8`, fractional phase sweep ($0..\pi$) | `truePeakDb >= peakDb` and recovers true continuous envelope | `±0.25 dBTP` vs analytical envelope | Pass once Table 4 vectors run | `[standard]` / `[expérimentation]` |
+| `T07` | Universal Invariant & Table 4 Sanity | All 6 | Impulse, DC `1.0`, arbitrary phase sines | `truePeakDb[c] >= peakDb[c]` ALWAYS; DC sum = `1.0 ± 1e-6` per branch; Table 4 coeffs match verbatim | Exact inequality (`>=`) | Never reports `truePeak < samplePeak` | `[calcul]` / `[standard]` |
+| `T08` | Ring Drop FIR State Reset | `48k, 192k` | Continuous `0.5` DC followed by simulated `droppedAudioSamples` delta $> 0$ then `-0.5` step | Delay line zeros on drop; no bogus $> +0.5$ overshoot across discontinuity | No overshoot above step Gibbs bound | `kAudioDiscontinuity` set & FIR reset | `[calcul]` |
+
+---
+
+## 3. Metric D — Crest Factor
+
+| ID | Test Name | Sample Rates | Input Signal | Expected Result | Tolerance | Pass Criterion | Evidence |
+|---|---|---|---|---|---|---|---|
+| `T09` | Sine, Multi-Tone, & Silence Gate | `48k, 96k` | (a) 1 kHz sine; (b) 4-tone sum (`CF = 12.00 dB`); (c) `-80 dBFS` noise | (a) `crestSampleDb = 3.01 dB`; (b) `12.00 dB`; (c) `kValidCrest == 0`, `0.0` | `±0.05 dB` | Matches `peakDb - rmsDb` & silent gate | `[calcul]` |
+
+---
+
+## 4. Metric E — LUFS (`M, S, I`) & LRA (Corrections A & E, `OD-1`, `OD-2`, `OD-6`)
+
+| ID | Test Name | Sample Rates | Input Signal | Expected Result | Tolerance | Pass Criterion | Evidence |
+|---|---|---|---|---|---|---|---|
+| `T10` | **Unity-K** Channel Summation Reference | `48k` | 1 kHz `0 dBFS` peak sine (`amp = 1.0`), K-filter bypassed (`\|H_K\| = 1`) | **Mono:** `-3.7013 LUFS` (`~ -3.70`); **Stereo L=R:** `-0.6910 LUFS` (`~ -0.69`); delta `+3.0103 LU` | `±0.01 LU` | Verifies `-0.691 + 10log10(sum G_i z_i)` | `[calcul]` / `[standard]` |
+| `T11` | **Full K-Weighted** `997 Hz` & `1000 Hz` (`OD-6`) | **All 6** | (a) `997 Hz` `0 dBFS` peak; (b) `1000 Hz` `0 dBFS` peak (Mono & Stereo) | `997 Hz`: Mono `-3.0103`, Stereo `0.0000 LUFS`; `1000 Hz`: Mono `-3.0036`, Stereo `+0.0067 LUFS` | `±0.05 LU` (`44.1..192k`) | Exact 48k Table 1/2; analytical bilinear within `0.05 LU` | `[calcul]` / `[standard]` / `[expérimentation]` |
+| `T12` | Gating Scenario 1: Steady Single Level | All 6 | `10.0 s` stereo `997 Hz` @ `-23.0 LUFS` (`97` blocks) | `M = S = I = -23.0000 LUFS` | `±0.05 LU` | All blocks valid after `400 ms` / `3.0 s` | `[calcul]` |
+| `T13` | Gating Scenario 2: **Corrected Two-Level Exclusion (`-23 / -40`)** | `48k, 96k, 192k` | `10.0 s @ -23.0 LUFS` + `20.0 s @ -40.0 LUFS` (`297` blocks: `97` @ `-23`, `3` transitions `-24.2206, -25.9245, -28.7681`, `197` @ `-40`) | `z_abs_mean = -27.6220`, $\Gamma_r = -37.6220$ (`197` `-40 LUFS` blocks **excluded**); `100` blocks retained → **`I = -23.0643 LUFS`** | `±0.10 LU` (unbinned) / `±0.15 LU` (`0.05 LU` hist) | Proves $-10\text{ LU}$ relative gate excludes `-40 LUFS` tail | `[calcul]` |
+| `T14` | Gating Scenario 3: **Non-Exclusion Regression Guard (`-23 / -36`)** | `48k` | `10.0 s @ -23.0 LUFS` + `20.0 s @ -36.0 LUFS` (`297` blocks) | `z_abs_mean = -27.3753`, $\Gamma_r = -37.3753$ (`-36.0 > -37.3753` → **ALL 297 blocks kept**) → **`I = -27.3753 LUFS`** | `±0.10 LU` | Explicitly verifies `-36` is NOT excluded (prevents Rev 2 regression) | `[calcul]` |
+| `T15` | Gating Scenario 4: Two-Level Both Kept (`-20 / -26`) | `48k` | `10.0 s @ -20.0 LUFS` + `10.0 s @ -26.0 LUFS` (`197` blocks) | $\Gamma_r = -32.0371$ → all 197 kept → **`I = -22.0371 LUFS`** | `±0.10 LU` | Exact gated power mean of unequal blocks | `[calcul]` |
+| `T16` | Gating Scenario 5: Silent Prefix & Suffix | `48k` | `5.0 s @ -90.0` + `10.0 s @ -23.0` + `5.0 s @ -90.0` (`103` active blocks > `-70`) | `-90` blocks gated by `-70.0 LUFS`; `6` boundary `100 ms` fade blocks included → **`I = -23.1284 LUFS`** | `±0.10 LU` | Matches exact 400 ms hop transition math | `[calcul]` |
+| `T17` | Gating Scenario 6: Sub-Threshold Silence | `48k` | `20.0 s @ -75.0 LUFS` | Zero blocks $> -70.0$ → `kValidLufsIntegrated == 0`, `lufsIntegrated = -120.0` | Exact flag `0` | Never divides by 0 (`0` blocks) | `[calcul]` |
+| `T18` | Gating Scenario 7: Transport Gate (`OD-2`) & Playhead Contention | `48k, 192k` | `5 s` playing `-23 LUFS` → `5 s` paused (`isPlaying=false`) @ `-10 LUFS` → `5 s` playing `-23 LUFS`; PLUS concurrent writer/worker stress test on `TrackRuntime` | `I` & `LRA` remain `-23.00` (ignore `-10 LUFS` while stopped); `M`/`S` reflect `-10 LUFS`; `0` spurious false-pauses under TSan contention | `±0.05 LU`, `0` false pauses | Validates `OD-2` & fixes `TrackRuntime.cpp:742` | `[calcul]` |
+| `T19` | Gating Scenario 8: **LRA Tech 3342 (`3 s` blocks, `-20 LU`, `0.05 LU` hist)** | `48k, 96k` | (a) `2.5 s` active; (b) `10 s` steady `-23`; (c) `10 s @ -18` + `10 s @ -28`; (d) `4.0 s` edge check; (e) EBU Tech 3342 vectors | (a) `kValidLra=0`; (b) `0.00 LU`; (c) compares `0.05 LU` histogram vs exact unbinned `P95 - P10` (error `<= 0.05 LU` for `>= 10 s`, `< 0.20 LU` documented at `4.0 s`) | `±0.05 LU` (`>=10 s`), `±0.25 LU` (`4 s`) | `LRA` uses `3 s` blocks, `-20 LU` gate | `[calcul]` / `[standard]` / `[expérimentation]` |
+
+---
+
+## 5. Metric F, G, H, Sanitization & Concurrency
+
+| ID | Test Name | Sample Rates | Input Signal | Expected Result | Tolerance | Pass Criterion | Evidence |
+|---|---|---|---|---|---|---|---|
+| `T20` | Transient Negative Controls (Correction G) | All 6 | (a) `-80 dBFS` noise; (b) steady `1 kHz` sine; (c) `+6 dB / 2 s` linear gain ramp | `0` onsets triggered; `transientDensityHz = 0.0`, `transientCountDelta = 0` | Exact `0` | Noise gate & adaptive threshold suppress false positives | `[calcul]` / `[expérimentation]` |
+| `T21` | Transient Rate & Refractory (`50 ms`) | `44.1k, 48k, 96k, 192k` | (a) 1 ms impulse / `1.0 s`; (b) `150 BPM` 16th perc (`10 Hz`); (c) `25 ms` double-hit | (a) `1.0 Hz`; (b) `10.0 Hz`; (c) second hit suppressed (`<= 20 Hz`) | `±0.5 Hz` steady | Invariant across `N_fft` (`2048/4096/8192`) | `[calcul]` / `[expérimentation]` |
+| `T22` | Stereo Metrics & Mono Protection | `48k, 192k` | (a) `L=R`; (b) `L=-R`; (c) Hard-left (`R=0`); (d) **Mono** (`numChannels=1`); (e) dynamic Stereo→Mono switch | (a) corr `+1`, side `0`; (b) corr `-1`, side `1`; (c) `kValidStereoCorrelation=0`, side `0.5`, lr `-1`; (d)/(e) `kValidStereoBasic=0`, `0.0f` | `±0.01` | Mono NEVER produces synthetic stereo metrics | `[calcul]` |
+| `T23` | High-Rate `bandEnergyDb[0]` `[20, 60) Hz` Fix | `176.4k, 192k` | `40 Hz` `-12 dBFS` sine (`N_fft = 8192`, `binHz ≈ 23.4 Hz`) | `bandEnergyDb[0]` reports `~ -12 dBFS` (NOT `-120 dBFS` as in Phase 0.3.3!) | `±1.5 dB` | Fixes Finding A-1 | `[calcul]` |
+| `T24` | S3 Decimated LF Bank (`25..160 Hz`, Correction F) | **All 6 (`44.1..192k`)** | Swept sines across bands `0..8` (`f_c`, `f_1`, `f_2`, `±1/3 oct`, `±1 oct`) + `1200 Hz` alias stress | `0.000 dB` at $f_c$; `-3.01 dB` at $f_1/f_2$; `-18.30 dB` at `±1/3 oct`; `-48.78 dB` at `±1 oct`; `>90 dB` alias attenuation | `±0.05 dB` peak/edge; `±0.5 dB` stopband | Rate-invariant across all 6 rates; `double` stable | `[calcul]` / `[expérimentation]` |
+| `T25` | Spectral Descriptors, `NaN/Inf`, Zero-Alloc & TSan | `48k, 192k` | White noise, `1 kHz` sine, injected `NaN`/`+Inf`, plus 60s `-fsanitize=thread` `TrackRuntime`/`MasterRuntime` stress | Centroid `1 kHz` on sine; Flatness `~1.0` on white noise; `nonFiniteSampleCount` exact; **0 heap allocs** in audio & worker loops; **0 TSan races** | Centroid `±25 Hz`, Flatness `>0.9` | Sanitizes before IIR/FIR/FFT; TSan clean | `[calcul]` |
+
+---
+
+## 6. Build Script & Native Apple Silicon / Logic Pro 11 Matrix *(NOT EXECUTED)*
+
+| ID | Test Name | Platform | Scope / Procedure | Pass Criterion | Status |
+|---|---|---|---|---|---|
+| `T26` | Proposed `build_and_install.sh` Mock Harness | macOS / Linux Bash 3.2 | Non-destructive harness mocking `build_step0_3.sh`, `install_step0_3.sh`, `lipo`, `tee` failure, missing bundle, exit codes `0`, `1`, `2` | Exact exit code propagation (`0/1/2`), unwritable log dir fails with `1`, wrong arch aborts before install, `0` partial state left | **NOT EXECUTED** |
+| `T27` | Apple Silicon macOS + Logic Pro 11 Regression & CPU Benchmark | Apple Silicon macOS (M1 Pro) | Native Release `arm64` build → `auval -v aufx Mdtr MxDr` & `Mdms MxDr` → Logic Pro 11 (`48/96/192 kHz`): `1, 16, 32, 64` tracks, Session Groups `1..4`, close/reopen, duplication, 2 projects | 100% Phase 0.3.3 parity, `auval` PASS, `droppedAudioSamples == 0`, empirically measured CPU/RAM recorded | **NOT EXECUTED** |
+
+
+================================================================================
+6. OPEN ISSUES & ARCHITECTURAL DECISIONS (REV 3)
+Source: MixingDoctor/docs/PHASE0_4_1_OPEN_ISSUES_REV3.md
+================================================================================
+
+
+# MIXING DOCTOR — PHASE 0.4.1 OPEN ISSUES & ARCHITECTURAL DECISIONS (REV 3)
+
+- **Document ID:** `MD-PHASE-0.4.1-ISSUES-REV3`
+- **Baseline Commit:** `c0a9423a8ff6865d288861754572b57a58e9fdea`
+- **Status:** **SPECIFICATION ONLY — NO IMPLEMENTATION AUTHORIZED**
+
+---
+
+## 1. Architectural Decisions Integrated (`OD-1` .. `OD-6`)
+
+The following 6 project decisions from Rev 2 are formally adopted in Rev 3, together with their mandatory technical prerequisites and validation conditions:
+
+| ID | Decision Summary | Technical Integration & Prerequisites |
+|---|---|---|
+| **`OD-1`** | Run `M, S, I, LRA` loudness engine on **both `TrackRuntime` and `MasterRuntime`**. | Both runtimes share the same `DspAnalysisEngine` (worker-owned under `dspMutex_`). Note: `MasterRuntime` processes the master bus output under the same host transport playhead gating. |
+| **`OD-2`** | Accumulate **`I` and `LRA` only when `playhead.isPlaying && !isBypassed`**; keep **`M` and `S` live** while audio flows. | **Mandatory Code Prerequisite:** Fix `TrackRuntime.cpp:742` (`(void)ring_.tryReadLatestPlayhead(ph);`) to use bounded retry + `lastValidPlayhead_` fallback so concurrent read contention never emits a spurious `isPlaying = false` pause. Also reset partial $100\text{ ms}$ step and sliding windows on transport stop/restart or SPSC drop discontinuities. |
+| **`OD-3`** | Adopt **S3 Hybrid spectral architecture** (rate-scaled STFT `2048/4096/8192` + decimated 6th-order Butterworth IIR LF bank for `25..160 Hz`). | Decimation ($D \in \{16, 32, 64\}$ via 8th-order Butterworth LPF @ `300 Hz`) preserves exact pole precision and cuts 192 kHz LF CPU by 11x. Document $+0.20\text{ dB}$ ENBW difference vs STFT on broadband signals and explicit **non-IEC 61260 Class 1** designation. |
+| **`OD-4`** | Keep **`Protocol.hpp` V1 (`112 B`) strictly untouched** in Phase 0.4.1; defer **Protocol V2 (`336 B`)** to Phase 0.4.2. | All Phase 0.4.1 metrics are populated in `AnalysisResult` and local snapshots/tests during 0.4.1; zero risk to validated Phase 0.3.3 `TRACK <-> MASTER` UDS wire compatibility. |
+| **`OD-5`** | Use **uniform 4x True Peak oversampling across all 6 sample rates (`44.1..192 kHz`)** initially. | Preserves uniform accuracy for near-Nyquist and $F_s/4$ inter-sample peaks at `176.4/192 kHz` (`55.72M MAC/s` total per stereo 192k track). Rate-adaptive optimization may only be considered later if M1 Pro benchmarks demand it. |
+| **`OD-6`** | Use exact ITU-R BS.1770-4 Tables 1–2 at `48 kHz` and **analytical bilinear K-weighting** (unnormalized Stage 2 `[1,-2,1]`) at `44.1, 88.2, 96, 176.4, 192 kHz`. | Analytical deviation $\le 0.036\text{ dB}$ over `50 Hz..15 kHz` (`[1. Mathematically established]`); requires experimental verification at high frequencies/high sample rates (`[4. Not yet experimentally validated]`). |
+
+---
+
+## 2. Unresolved Technical Risks, Prerequisites & Experimental Unknowns
+
+1. **BS.1770-4 Annex 2 Table 4 Coefficients (`[4. Not yet experimentally validated]`):**
+   - The 48 exact polyphase FIR coefficients from ITU-R BS.1770-4 Annex 2 Table 4 are NOT yet transcribed into code. They MUST be transcribed verbatim from the official standard text (preserving Phase 0 exact indexing and `max(SamplePeak, max_p |y_p|)` invariant) and verified against reference True Peak test signals before any compliance claim is made.
+2. **Official EBU Tech 3341 / Tech 3342 Compliance Vectors (`[4. Not yet experimentally validated]`):**
+   - While the math of `M`, `S`, `I`, and `LRA` is established, the `0.05 LU` fixed-memory histogram quantization is an $O(1)$-RAM engineering approximation (up to `0.05 LU` on steady signals, up to `~0.20 LU` on edge `4.0 s` programs). Official EBU test vectors (including `seq-3341-*` and `seq-3342-*`) must be executed in Phase 0.4.1 verification to confirm `<= ±0.1 LU` compliance or adjust bin width (e.g., `0.025 LU` if needed, `115 KiB`).
+3. **K-Weighting High-Frequency Deviation at Non-48 kHz (`[4. Not yet experimentally validated]`):**
+   - Bilinear frequency warping above `15 kHz` at `44.1 kHz` vs `192 kHz` is analytically small in the speech/presence band (`<= 0.036 dB` up to `15 kHz`) but must be verified with reference loudness sweeps across all 6 sample rates.
+4. **Transient Density Parameter Calibration (`[4. Not yet experimentally validated]`):**
+   - Initial operational constants ($C=100.0$, $\delta_{\text{abs}}=0.025$, $\delta_{\text{floor}}=0.015$, $\lambda=2.4$, $T_{\text{refract}}=50\text{ ms}$) are mathematically coherent for synthetic pulses and ramps, but have NOT been calibrated against real multi-track music (drums, vocals, acoustic guitar, dense EDM/orchestral mixes). Post-implementation corpus tuning is explicitly expected.
+5. **Playhead Caller Defect in `TrackRuntime.cpp:742` (`[1. Mathematically established]`):**
+   - `SpscAudioRingBuffer`'s `seq_cst` atomic seqlock has zero C++20 data races, **but** `TrackRuntime.cpp:742` currently ignores a `false` return from `tryReadLatestPlayhead(ph)`. Must be fixed with bounded retry + `lastValidPlayhead_` cache before Phase 0.4.1 `OD-2` testing.
+6. **Empirical Apple Silicon M1 Pro CPU/Memory Profiling (`[4. Not yet experimentally validated]`):**
+   - `13.58M MAC/s` (`48 kHz`) and `55.72M MAC/s` (`192 kHz`) per stereo track (`3.57 GMAC/s` for 64 tracks @ 192 kHz) are exact arithmetic counts, NOT measured wall-clock runtime. Multi-core scheduling, NEON auto-vectorization, transcendentals (`log10`/`ln`), and worker wake-up overhead on macOS `arm64` remain unmeasured until Phase 0.4.1 implementation runs in Logic Pro 11.
+7. **Master Cross-Track Telemetry & UI (`OD-4` Scope Boundary):**
+   - Remote track-to-master transport of the new Phase 0.4.1 metrics is intentionally deferred to Phase 0.4.2 (`TrackFeaturePayloadV2`, `336 B` payload / `352 B` wire).
+
+---
+
+## 3. Explicit Readiness Gate Prior to Phase 0.4.1 Implementation
+
+Before authorizing Phase 0.4.1 C++ implementation, the following rules are frozen:
+1. Preserve 100% of Phase 0.3.3 (`c0a9423a8ff6865d288861754572b57a58e9fdea`) AUv2 IDs, UDS V1 wire protocol, real-time 0-alloc / 0-lock audio callback, and 0-sample latency.
+2. Fix `TrackRuntime.cpp:742` playhead `tryReadLatestPlayhead` caller handling in the same implementation batch.
+3. Transcribe verbatim BS.1770-4 Annex 2 Table 4 coefficients directly from the published ITU standard before writing True Peak tests.
+4. Do NOT claim ITU-R BS.1770-4, EBU R128 / Tech 3341 / Tech 3342, or IEC 61260 compliance in docs or UI before passing their respective reference test vectors.
+
+
+================================================================================
+7. BUILD & INSTALL SCRIPT AUDIT (REV 3)
+Source: MixingDoctor/docs/PHASE0_4_1_BUILD_SCRIPT_AUDIT_REV3.md
+================================================================================
+
+
+# MIXING DOCTOR — PHASE 0.4.1 BUILD & INSTALL WRAPPER SCRIPT AUDIT (REV 3)
+
+- **Document ID:** `MD-PHASE-0.4.1-SCRIPT-REV3`
+- **Baseline Commit:** `c0a9423a8ff6865d288861754572b57a58e9fdea`
+- **Authorization Status:** **SPECIFICATION & AUDIT ONLY — NO SCRIPT CREATED OR MODIFIED IN `scripts/`**
+
+This document audits and corrects the proposed `scripts/build_and_install.sh` convenience wrapper for future Phase 0.4.1+ deployment on macOS Apple Silicon (Bash 3.2.57 `/bin/bash`), preserving the baseline `build_step0_3.sh` and `install_step0_3.sh` unchanged.
+
+---
+
+## 1. Critical Bug Found in Rev 2 Draft & Exact Fix (Correction B)
+
+### 1.1 The `PIPESTATUS` Reset Bug in Rev 2
+In the Rev 2 draft:
+```bash
+set +e
+./scripts/build_step0_3.sh 2>&1 | tee -a "${LOG_FILE}"
+PIPELINE_RC=${PIPESTATUS[0]}
+TEE_RC=${PIPESTATUS[1]}
+set -e
+```
+**Why this is broken in Bash (including Apple Bash 3.2.57):**
+Executing ANY simple command — including variable assignment `PIPELINE_RC=${PIPESTATUS[0]}` — **resets the `PIPESTATUS` array** before `TEE_RC=${PIPESTATUS[1]}` is evaluated! Consequently, `TEE_RC` always evaluates to empty string `""` (or triggers `unbound variable` error under `set -u`!), losing `tee`'s write/disk-full exit code completely.
+
+### 1.2 Exact Corrected Capture Pattern (Bash 3.2.57 Safe)
+`PIPESTATUS` MUST be copied atomically in a **single array assignment** immediately after the pipeline:
+```bash
+set +e
+"${SCRIPT_DIR}/build_step0_3.sh" 2>&1 | tee -a "${LOG_FILE}"
+PIPE_RESULTS=( "${PIPESTATUS[@]}" )
+set -e
+PIPELINE_RC="${PIPE_RESULTS[0]:-1}"
+TEE_RC="${PIPE_RESULTS[1]:-1}"
+```
+- **Single evaluation:** `"${PIPESTATUS[@]}"` captures both `[0]` (child script) and `[1]` (`tee`) before `PIPESTATUS` is overwritten by the assignment itself.
+- **Bash 3.2.57 & `set -u` safety:** Using `PIPE_RESULTS=( "${PIPESTATUS[@]}" )` followed by `:-1` defensive parameter expansion cannot trigger `unbound variable` even under edge-case pipe failures.
+
+---
+
+## 2. Edge-Case & Reliability Audit (Apple Bash 3.2.57)
+
+1. **`set -euo pipefail` + `tee` Interaction:**
+   - Wrapping pipelines in `set +e ... set -e` prevents premature script termination before `PIPE_RESULTS` is inspected, ensuring clean error messages and exact exit-code preservation (`0`, `1`, `2`).
+   - Importantly, if `PIPELINE_RC -ne 0` OR `TEE_RC -ne 0` (e.g., disk full while writing logs), the wrapper explicitly reports both codes and exits `1` (or preserves `2` from `install_step0_3.sh` when `TEE_RC -eq 0` and `INSTALL_RC -eq 2`).
+2. **Unwritable `LOG_DIR` / Disk-Full Pre-Flight Check:**
+   - In Rev 2, if `LOG_DIR` was unwritable or permissions failed, `mkdir -p` / `tee` could produce noisy shell errors before logging started.
+   - **Rev 3 Fix:** Validate `mkdir -p "${LOG_DIR}"` and pre-create/truncate `: > "${LOG_FILE}"` under explicit error handling BEFORE launching any build/install stage; if log initialization fails, emit a clear stderr diagnostic and exit `1` immediately.
+3. **Architecture Verification (`lipo -archs` vs `MD_OSX_ARCHITECTURES`):**
+   - Wait to run `lipo -archs` only on macOS (`uname -s == Darwin`) on BOTH built binaries:
+     - `MIXING DOCTOR TRACK.component/Contents/MacOS/MIXING DOCTOR TRACK`
+     - `MIXING DOCTOR MASTER.component/Contents/MacOS/MIXING DOCTOR MASTER`
+   - Parse requested architectures (`MD_OSX_ARCHITECTURES:-arm64`, split on `;` or space for multi-arch universal builds like `arm64;x86_64`) and verify every requested arch is present in `lipo -archs` output. Missing binary or missing requested arch aborts with exit `1` **before** touching `install_step0_3.sh`.
+4. **Missing `.component` Bundle Protection:**
+   - Explicitly guard `[[ -n "${TRACK_BUNDLE}" && -d "${TRACK_BUNDLE}" ]]` and `[[ -n "${MASTER_BUNDLE}" && -d "${MASTER_BUNDLE}" ]]` after `build_step0_3.sh`, aborting cleanly with exit `1` if `find` returns empty (which `set -euo pipefail` + `|| true` otherwise hides).
+5. **Preservation of `install_step0_3.sh` Rollback & Exit Codes (`0`, `1`, `2`):**
+   - `install_step0_3.sh` retains 100% ownership of staging, `codesign`, SHA-256 pre-install backup manifests, transactional replacement, SHA-256 verified rollback on error (`exit 1`), and Policy B when `auval` is absent (`exit 2`). The wrapper propagates `INSTALL_RC=2` verbatim as exit `2` rather than masking it to `0` or `1`.
+
+---
+
+## 3. Proposed Reference Script (`build_and_install.sh` — Specification Only, NOT Created)
+
+```bash
+#!/usr/bin/env bash
+# Verified Bash 3.2.57+ convenience wrapper for MIXING DOCTOR (macOS).
+# Calls build_step0_3.sh then install_step0_3.sh with atomic PIPESTATUS capture,
+# architecture verification, and explicit exit-code preservation (0, 1, 2).
+set -euo pipefail
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "[MixingDoctor] ERROR: build_and_install.sh requires macOS (Darwin)." >&2
+  exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+BUILD_DIR="${ROOT_DIR}/build"
+LOG_DIR="${MD_LOG_DIR:-${ROOT_DIR}/build_logs}"
+TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
+LOG_FILE="${LOG_DIR}/build_and_install_${TIMESTAMP}.log"
+EXPECTED_ARCHES_RAW="${MD_OSX_ARCHITECTURES:-arm64}"
+
+if ! mkdir -p "${LOG_DIR}" 2>/dev/null || ! : > "${LOG_FILE}" 2>/dev/null; then
+  echo "[MixingDoctor] ERROR: Cannot create or write log file: ${LOG_FILE}" >&2
+  exit 1
+fi
+
+log_msg() {
+  printf '%s\n' "$*" | tee -a "${LOG_FILE}"
+}
+
+run_logged_stage() {
+  local stage_label="$1"
+  local stage_script="$2"
+  local pipe_results=()
+  local cmd_rc=1
+  local tee_rc=1
+
+  log_msg "[MixingDoctor] === Stage: ${stage_label} ==="
+  set +e
+  "${stage_script}" 2>&1 | tee -a "${LOG_FILE}"
+  pipe_results=( "${PIPESTATUS[@]}" )
+  set -e
+
+  cmd_rc="${pipe_results[0]:-1}"
+  tee_rc="${pipe_results[1]:-1}"
+
+  if [[ "${tee_rc}" -ne 0 ]]; then
+    echo "[MixingDoctor] ERROR: Logging failure (tee exit=${tee_rc}, disk full or I/O error) during ${stage_label}." >&2
+    return 1
+  fi
+  return "${cmd_rc}"
+}
+
+# 1. Build + CTest
+BUILD_RC=0
+if ! run_logged_stage "build_step0_3.sh" "${SCRIPT_DIR}/build_step0_3.sh"; then
+  BUILD_RC=$?
+  echo "[MixingDoctor] ERROR: Build stage failed (exit=${BUILD_RC}). See ${LOG_FILE}" >&2
+  exit 1
+fi
+
+# 2. Verify built .component bundles exist and contain requested architectures
+TRACK_BUNDLE="$(find "${BUILD_DIR}" -path "*/AU/MIXING DOCTOR TRACK.component" -type d | head -n 1 || true)"
+MASTER_BUNDLE="$(find "${BUILD_DIR}" -path "*/AU/MIXING DOCTOR MASTER.component" -type d | head -n 1 || true)"
+
+if [[ -z "${TRACK_BUNDLE}" || ! -d "${TRACK_BUNDLE}" || -z "${MASTER_BUNDLE}" || ! -d "${MASTER_BUNDLE}" ]]; then
+  echo "[MixingDoctor] ERROR: Built AUv2 .component bundles missing under ${BUILD_DIR}. Aborting before install." >&2
+  exit 1
+fi
+
+TRACK_BIN="${TRACK_BUNDLE}/Contents/MacOS/MIXING DOCTOR TRACK"
+MASTER_BIN="${MASTER_BUNDLE}/Contents/MacOS/MIXING DOCTOR MASTER"
+
+if [[ ! -f "${TRACK_BIN}" || ! -f "${MASTER_BIN}" ]]; then
+  echo "[MixingDoctor] ERROR: Mach-O binary missing inside built .component bundle." >&2
+  exit 1
+fi
+
+if ! command -v lipo >/dev/null 2>&1; then
+  echo "[MixingDoctor] ERROR: macOS lipo tool not found." >&2
+  exit 1
+fi
+
+EXPECTED_ARCHES_SPACE="${EXPECTED_ARCHES_RAW//;/ }"
+TRACK_ARCHES="$(lipo -archs "${TRACK_BIN}")"
+MASTER_ARCHES="$(lipo -archs "${MASTER_BIN}")"
+log_msg "[MixingDoctor] Verified TRACK archs: [${TRACK_ARCHES}], MASTER archs: [${MASTER_ARCHES}] (expected: ${EXPECTED_ARCHES_SPACE})"
+
+for req_arch in ${EXPECTED_ARCHES_SPACE}; do
+  case " ${TRACK_ARCHES} " in
+    *" ${req_arch} "*) ;;
+    *)
+      echo "[MixingDoctor] ERROR: TRACK binary missing requested arch '${req_arch}' (found: ${TRACK_ARCHES})." >&2
+      exit 1
+      ;;
+  esac
+  case " ${MASTER_ARCHES} " in
+    *" ${req_arch} "*) ;;
+    *)
+      echo "[MixingDoctor] ERROR: MASTER binary missing requested arch '${req_arch}' (found: ${MASTER_ARCHES})." >&2
+      exit 1
+      ;;
+  esac
+done
+
+# 3. Transactional Install + AU Validation (delegated to install_step0_3.sh)
+INSTALL_RC=0
+set +e
+run_logged_stage "install_step0_3.sh" "${SCRIPT_DIR}/install_step0_3.sh"
+INSTALL_RC=$?
+set -e
+
+if [[ "${INSTALL_RC}" -eq 0 ]]; then
+  log_msg "[MixingDoctor] SUCCESS: Build, arch check, install, and auval passed. Log: ${LOG_FILE}"
+  exit 0
+elif [[ "${INSTALL_RC}" -eq 2 ]]; then
+  log_msg "[MixingDoctor] PARTIAL (exit 2): Installed & signed, auval not found. Log: ${LOG_FILE}"
+  exit 2
+else
+  echo "[MixingDoctor] ERROR: Install stage failed (exit=${INSTALL_RC}; rollback handled by install_step0_3.sh). Log: ${LOG_FILE}" >&2
+  exit 1
+fi
+```
+
+---
+
+## 4. Non-Destructive Test Plan for `build_and_install.sh` *(NOT EXECUTED)*
+
+All tests below run in an isolated temporary directory (`mktemp -d`) with `PATH` prepended by lightweight mock stubs (`uname`, `lipo`, `build_step0_3.sh`, `install_step0_3.sh`, `tee`), touching zero system directories:
+
+| Case | Simulated Condition | Expected Wrapper Behavior | Expected Exit Code |
+|---|---|---|---|
+| `S01` | Normal pass (`build=0`, `arm64` Mach-O present, `install=0`) | Logs both stages, prints archs, completes cleanly | `0` |
+| `S02` | `build_step0_3.sh` returns `1` | Aborts immediately; `install_step0_3.sh` NOT invoked | `1` |
+| `S03` | `install_step0_3.sh` returns `2` (`auval` absent) | Propagates `2` exactly; does NOT mask as `0` or `1` | `2` |
+| `S04` | `install_step0_3.sh` returns `1` (triggers internal rollback) | Propagates `1`; reports rollback log path | `1` |
+| `S05` | Mock `tee` fails (`exit 1` / ENOSPC) while `build_step0_3.sh` succeeds (`exit 0`) | Atomic `PIPE_RESULTS=( "${PIPESTATUS[@]}" )` detects `tee_rc=1` and fails cleanly | `1` |
+| `S06` | Unwritable `MD_LOG_DIR=/dev/null/bad` | Pre-flight `: > "${LOG_FILE}"` exits `1` before running build | `1` |
+| `S07` | Missing `.component` bundle after build `exit 0` | Aborts before `install_step0_3.sh` | `1` |
+| `S08` | `MD_OSX_ARCHITECTURES=arm64` but `lipo -archs` returns `x86_64` | Rejects arch mismatch before `install_step0_3.sh` | `1` |

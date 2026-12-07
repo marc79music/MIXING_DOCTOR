@@ -1,0 +1,169 @@
+================================================================================
+MIXING DOCTOR — PHASE 0.4.1 — SPECIFICATION REV 3 (RAPPORT D'ANALYSE FINAL)
+================================================================================
+Repository          : https://github.com/marc79music/MIXING_DOCTOR (branche main)
+Commit de reference : c0a9423a8ff6865d288861754572b57a58e9fdea (Phase 0 Step 0.3.3 FINAL)
+Statut              : SPECIFICATION ONLY — AUCUNE IMPLEMENTATION AUTORISEE
+Verdict             : B. READY WITH EXPLICIT TECHNICAL RESERVATIONS
+================================================================================
+
+1. FICHIERS DOCUMENTAIRES PRODUITS (REV 3)
+--------------------------------------------------------------------------------
+- MixingDoctor/docs/PHASE0_4_1_REPOSITORY_AUDIT_REV3.md
+- MixingDoctor/docs/PHASE0_4_1_DSP_SPECIFICATION_REV3.md
+- MixingDoctor/docs/PHASE0_4_1_PROTOCOL_V2_PROPOSAL.md
+- MixingDoctor/docs/PHASE0_4_1_PERFORMANCE_BUDGET_REV3.md
+- MixingDoctor/docs/PHASE0_4_1_TEST_PLAN_REV3.md
+- MixingDoctor/docs/PHASE0_4_1_OPEN_ISSUES_REV3.md
+- MixingDoctor/docs/PHASE0_4_1_BUILD_SCRIPT_AUDIT_REV3.md
+- public/MixingDoctor-Phase0-Step0.4.1-SPEC-AUDIT-REPORT.txt (rapport complet consolide)
+- public/MixingDoctor-Phase0-Step0.4.1-REV3-REPORT.txt (ce rapport d'analyse final)
+
+2. INTEGRITE TECHNIQUE VERIFIEE (ZERO CODE MODIFIE)
+--------------------------------------------------------------------------------
+Verification executee via diff -rq contre un clone propre du commit
+c0a9423a8ff6865d288861754572b57a58e9fdea (MixingDoctor/ local ne contient pas .git) :
+- 0 modification sur l'ensemble des fichiers .cpp, .hpp, CMakeLists.txt,
+  scripts/*, tests/*, resources/*, Protocol.hpp v1 et docs Step 0.2-0.3.3.
+- 0 nouvelle archive .zip creee et 0 commit Git effectue.
+- Syntaxe du script wrapper propose dans PHASE0_4_1_BUILD_SCRIPT_AUDIT_REV3.md
+  verifiee par bash -n (code retour 0, non cree dans scripts/).
+
+3. SYNTHESE DES 7 CORRECTIONS (A..G) ET DECISIONS ARCHITECTURALES (OD-1..OD-6)
+--------------------------------------------------------------------------------
+
+[Correction A] Gating LUFS exact (BS.1770-4 / EBU Tech 3341, blocs 400 ms / pas 100 ms)
+- Scenario corrige 10.0 s @ -23.0 LUFS + 20.0 s @ -40.0 LUFS (297 blocs) :
+  * Moyenne apres seuil absolu (-70 LUFS) : z_abs_mean = -27.6220 LUFS
+  * Seuil relatif Gamma_r = -37.6220 LUFS
+  * Les 197 blocs a -40.0 LUFS sont exclus (2.378 LU sous Gamma_r)
+  * 100 blocs conserves (97 purs @ -23.0 + 3 blocs de transition
+    [-24.2206, -25.9245, -28.7681]) => Integrated = -23.0643 LUFS
+- Contre-test de non-regression (10.0 s @ -23.0 + 20.0 s @ -36.0 LUFS) :
+  * Gamma_r = -37.3753 LUFS => les 297 blocs restent inclus => -27.3753 LUFS
+  * Demontre que la valeur -36 LUFS de la Rev 2 n'etait pas exclue.
+- Autres scenarios verifies :
+  * 10 s @ -20 + 10 s @ -26 (197 blocs) => Gamma_r = -32.0371 => -22.0371 LUFS
+  * 5 s @ -90 + 10 s @ -23 + 5 s @ -90 (103 blocs > -70) => -23.1284 LUFS
+- Reference sinus 1 kHz 0 dBFS crete :
+  * Gain K unitaire (|H_K|=1) : Mono = -3.7013 LUFS (~ -3.70),
+    Stereo dual-mono = -0.6910 LUFS (~ -0.69), ecart exact +3.0103 LU
+    (sommation de puissance BS.1770-4 + offset -0.691).
+  * K-weighting complet @ 48 kHz :
+    997 Hz  => Mono -3.0103 LUFS, Stereo  0.0000 LUFS
+    1000 Hz => Mono -3.0036 LUFS, Stereo +0.0067 LUFS
+
+[Correction B] Script wrapper build_and_install.sh (Apple Bash 3.2.57)
+- Bug Rev 2 identifie : PIPELINE_RC=${PIPESTATUS[0]} reinitialise PIPESTATUS
+  avant l'evaluation de TEE_RC=${PIPESTATUS[1]}.
+- Correctif Rev 3 : capture atomique PIPE_RESULTS=( "${PIPESTATUS[@]}" ) puis
+  lecture CMD_RC="${PIPE_RESULTS[0]:-1}" et TEE_RC="${PIPE_RESULTS[1]:-1}".
+- Durcissement : pre-verification mkdir -p + : > "${LOG_FILE}" avant pipeline
+  (echec propre code 1 si disque plein ou dossier non inscriptible),
+  verification lipo -archs vs MD_OSX_ARCHITECTURES sur les 2 binaires AUv2,
+  garde sur bundles manquants, preservation stricte des codes retour 0/1/2
+  et du rollback SHA-256 d'install_step0_3.sh.
+
+[Correction C] Modele memoire C++20 du Playhead (SpscAudioRingBuffer & TrackRuntime)
+- Audit exact de SpscAudioRingBuffer.hpp (lignes 231-285) :
+  * Les 5 emplacements partages (playheadSeq_, playheadDawTimeBits_,
+    playheadBpmBits_, playheadSteadyNs_, playheadFlags_) sont tous des
+    std::atomic (is_always_lock_free == true) en std::memory_order_seq_cst.
+  * PlayheadSnapshot est strictement local au thread.
+  * [1. Mathematiquement etabli] Aucune data race C++20 ([intro.races]/21),
+    execution definie par le standard C++20 ([atomics.order]/3-4),
+    wait-free cote audio writer (6 stores seq_cst), lock-free cote worker.
+  * Le test TSan (test_playhead_snapshot) valide uniquement l'absence de race
+    sur les entrelacements executes et ne remplace pas la preuve formelle.
+- Defaut reel decouvert cote appelant (TrackRuntime.cpp:742) :
+  * `(void)ring_.tryReadLatestPlayhead(ph);` ignore le retour `false` en cas
+    de contention et passe un `PlayheadSnapshot{}` nul (`isPlaying = false`).
+  * Sous OD-2, cela provoquerait de fausses pauses d'accumulation I / LRA.
+  * Correction requise en Phase 0.4.1 : boucle de retry bornee (ex. 4 essais)
+    + repli sur lastValidPlayhead_ (avec option Triple Buffer wait-free M2
+    documentee en fallback).
+
+[Correction D] True Peak 4x (OD-5 — BS.1770-4 Annexe 2)
+- Sur-echantillonnage uniforme 4x sur les 6 frequences (44.1..192 kHz) adopte
+  pour Phase 0.4.1 (rejet des assertions non prouvees sur 1x/2x ou 192 kHz).
+- Exigence stricte : transcription verbatim des 48 coefficients de la Table 4
+  BS.1770-4 Annexe 2 ; ne pas supposer une phase 0 exacte [0..1..0] sur un
+  filtre symetrique a 48 taps ; imposer l'invariant max(SamplePeak, max_p |y_p|)
+  afin que TruePeak >= SamplePeak soit toujours garanti.
+- Aucune conformite BS.1770-4 revendiquee avant passage des vecteurs officiels.
+
+[Correction E] LRA (EBU Tech 3342)
+- Blocs 3.0 s (pas 100 ms, chevauchement 2.9 s), seuil absolu -70.0 LUFS,
+  seuil relatif -20.0 LU, LRA = P_95 - P_10.
+- L'histogramme 0.05 LU (28.8 KiB) est explicitement qualifie d'approximation
+  d'ingenierie O(1) RAM (ecart <= 0.038 LU sur tests 20-30 s, jusqu'a ~0.20 LU
+  sur programme limite de 4.0 s ; < 3.0 s => kValidLra = 0).
+
+[Correction F] Architecture Spectrale Hybride S3 (25..160 Hz — OD-3)
+- STFT principal adapte au taux (2048 @ <=50k, 4096 @ <=100k, 8192 @ >100k,
+  hop N/4) : corrige l'aveuglement Band 0 [20, 60) Hz de BasicAnalyzer a 176.4
+  et 192 kHz et couvre 200 Hz..20 kHz + descripteurs spectraux.
+- Banc IIR basse frequence S3 (9 bandes IEC 1/3 octave, 25..160 Hz) :
+  * Decimation D in {16, 32, 64} vers Fs_lf in {2756.25, 3000} Hz via
+    passe-bas anti-repliement Butterworth ordre 8 (fc = 300 Hz, >96 dB @ 1200 Hz,
+    droop <0.001 dB @ 160 Hz).
+  * 9 passe-bandes Butterworth ordre 6 (3 biquads double precision par bande) :
+    0.000 dB @ fc, -3.01 dB @ f1/f2, -18.30 dB @ +-1/3 oct, -48.78 dB @ +-1 oct,
+    ENBW pi/3 (+0.20 dB sur bruit blanc vs STFT), reduction CPU 11x @ 192 kHz.
+  * Explicitement NON revendique IEC 61260 Classe 1.
+
+[Correction G] Densite de transitoires (flux spectral)
+- Parametres operationnels complets : C = 100.0, bandes actives
+  [40 Hz, min(18 kHz, 0.45 Fs)], noise gate -65.0 dBFS, EMA 500 ms,
+  delta_abs = 0.025, delta_floor = 0.015, lambda = 2.4, refractaire 50 ms.
+- Separation nette entre formulation algorithmique, comportement attendu sur
+  signaux synthetiques, et constantes initiales a calibrer experimentalement.
+
+[Decisions OD-1..OD-6]
+- OD-1 : M, S, I, LRA sur TrackRuntime ET MasterRuntime.
+- OD-2 : I et LRA accumules uniquement si playhead.isPlaying && !isBypassed ;
+  M et S toujours actifs sur flux audio.
+- OD-3 : S3 Hybride (STFT adapte + LF IIR decime 25..160 Hz).
+- OD-4 : Protocol.hpp V1 (112 B) intouchable en 0.4.1 ; V2 (336 B payload /
+  352 B filaire = 337,920 B/s pour 64 pistes @ 15 Hz) differe a Phase 0.4.2.
+- OD-5 : True Peak 4x uniforme (44.1..192 kHz).
+- OD-6 : K-weighting exact Tables 1-2 @ 48 kHz + bilineaire analytique
+  non-48 kHz (ecart <= 0.036 dB sur 50 Hz..15 kHz ; a valider jusqu'a 20 kHz).
+
+4. BUDGET CALCUL & MEMOIRE (CALCULE VS NON MESURE)
+--------------------------------------------------------------------------------
+- Thread Audio RT : 0 alloc, 0 lock, 0 latence (inchange vs 0.3.3).
+- RAM worker ajoutee / piste stereo : ~117 KiB (48k), ~173 KiB (96k), ~285 KiB (192k)
+  (soit ~7.3 MiB a ~17.8 MiB pour 64 pistes).
+- Cout arithmetique calcule / piste stereo (uniforme 4x + S3 decime) :
+  *  44.1 kHz : 12.46M MAC/s (64 pistes : 0.80 GMAC/s)
+  *  48.0 kHz : 13.58M MAC/s (64 pistes : 0.87 GMAC/s)
+  *  88.2 kHz : 25.08M MAC/s (64 pistes : 1.61 GMAC/s)
+  *  96.0 kHz : 27.31M MAC/s (64 pistes : 1.75 GMAC/s)
+  * 176.4 kHz : 51.19M MAC/s (64 pistes : 3.28 GMAC/s)
+  * 192.0 kHz : 55.72M MAC/s (64 pistes : 3.57 GMAC/s)
+- Mesures empiriques macOS Apple Silicon M1 Pro / Logic Pro 11 : NON EXECUTEES.
+
+5. POINTS RESTANT A VALIDER EXPERIMENTALEMENT & PREREQUIS
+--------------------------------------------------------------------------------
+1. Transcription verbatim et verification sur vecteurs officiels des 48
+   coefficients ITU-R BS.1770-4 Annexe 2 Table 4.
+2. Passage des vecteurs officiels EBU Tech 3341 / Tech 3342 (validation
+   tolerance <= +-0.1 LU de l'histogramme 0.05 LU).
+3. Validation du K-weighting bilineaire (OD-6) de 44.1 a 192 kHz jusqu'a 20 kHz.
+4. Calibration experimentale sur corpus audio reel des seuils transitoires
+   (C, delta_abs, delta_floor, lambda, T_refract).
+5. Correction conjointe de TrackRuntime.cpp:742 sous stress TSan + benchmarks
+   CPU/RAM/zero-dropout sur Apple Silicon M1 Pro dans Logic Pro 11 (jusqu'a
+   64 pistes @ 192 kHz).
+
+6. VERDICT FINAL
+--------------------------------------------------------------------------------
+B. READY WITH EXPLICIT TECHNICAL RESERVATIONS
+
+La specification Rev 3 est coherente et complete pour preparer l'implementation
+Phase 0.4.1 sous reserve de traiter les 5 points de validation et le correctif
+TrackRuntime.cpp:742 ci-dessus.
+L'implementation Phase 0.4.1 reste STRICTEMENT NON AUTORISEE sans approbation
+explicite de l'utilisateur.
+================================================================================

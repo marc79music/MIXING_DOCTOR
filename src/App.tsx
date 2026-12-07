@@ -117,7 +117,31 @@ export default function App() {
               className="inline-flex items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-zinc-100 font-medium text-sm px-4 py-2.5 transition-colors"
             >
               <FileText className="w-4 h-4" />
-              Download Final Report (.txt)
+              Download Step 0.3.3 Report (.txt)
+            </a>
+            <a
+              href="/MixingDoctor-Phase0-Step0.4.1-SPEC-AUDIT-REPORT.txt"
+              download="MixingDoctor-Phase0-Step0.4.1-SPEC-AUDIT-REPORT.txt"
+              className="inline-flex items-center justify-center gap-2 rounded-lg border border-sky-700/70 bg-sky-950/60 hover:bg-sky-900/60 text-sky-100 font-medium text-sm px-4 py-2.5 transition-colors"
+            >
+              <FileText className="w-4 h-4" />
+              Download Phase 0.4.1 Audit &amp; Spec (.txt)
+            </a>
+            <a
+              href="/MixingDoctor-Phase0-Step0.4.1-REV3-REPORT.txt"
+              download="MixingDoctor-Phase0-Step0.4.1-REV3-REPORT.txt"
+              className="inline-flex items-center justify-center gap-2 rounded-lg border border-indigo-700/70 bg-indigo-950/60 hover:bg-indigo-900/60 text-indigo-100 font-medium text-sm px-4 py-2.5 transition-colors"
+            >
+              <FileText className="w-4 h-4" />
+              Download Phase 0.4.1 Rev 3 Summary (.txt)
+            </a>
+            <a
+              href="/MixingDoctor-Phase0-Step0.4.1-REV3_1-REPORT.txt"
+              download="MixingDoctor-Phase0-Step0.4.1-REV3_1-REPORT.txt"
+              className="inline-flex items-center justify-center gap-2 rounded-lg border border-violet-600/80 bg-violet-950/70 hover:bg-violet-900/70 text-violet-100 font-medium text-sm px-4 py-2.5 transition-colors"
+            >
+              <FileText className="w-4 h-4" />
+              Download Phase 0.4.1 Rev 3.1 (.txt)
             </a>
           </div>
         </header>
