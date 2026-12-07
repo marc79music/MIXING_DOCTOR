@@ -77,6 +77,7 @@ public:
     TrackRuntime& operator=(const TrackRuntime&) = delete;
 
     void start(uint16_t sessionGroupId = 1, const std::string& overrideSocketDir = {});
+    void requestStop() noexcept;
     void stop() noexcept;
 
     void prepare(double sampleRate, std::size_t numChannels, std::size_t maxBlockSize);
@@ -104,6 +105,8 @@ public:
     [[nodiscard]] uint64_t ackedRegistrationGeneration() const;
     [[nodiscard]] bool consumeUidReassignedFlag() noexcept;
     [[nodiscard]] TrackUiSnapshot snapshot() const;
+    [[nodiscard]] bool isWorkerJoined() const noexcept;
+    [[nodiscard]] uint64_t selfStopAttemptCount() const noexcept;
 
     // Real-time audio thread entry points (lock-free atomic, zero heap allocations, read-only on audio pointers)
     void tapAudioFloat(const float* const* channelPtrs,
@@ -133,6 +136,7 @@ private:
 
     void startWorker();
     void stopWorker() noexcept;
+    [[nodiscard]] bool isOnWorkerThread() const noexcept;
     void workerLoop();
     [[nodiscard]] bool hasPendingControlWorkLocked() const noexcept;
     [[nodiscard]] bool sendRegistration();
@@ -193,10 +197,13 @@ private:
 
     std::unique_ptr<ITelemetryClientTransport> client_;
 
-    std::mutex workerLifecycleMutex_;
+    mutable std::mutex workerLifecycleMutex_;
     std::condition_variable workerCv_;
-    bool workerStop_ = false;
+    std::atomic<bool> workerStop_{false};
     bool workerRunning_ = false;
+    std::thread::id workerId_{};
+    std::atomic<bool> workerJoined_{true};
+    std::atomic<uint64_t> selfStopAttempts_{0};
     std::thread worker_;
 
     mutable std::mutex snapshotMutex_;

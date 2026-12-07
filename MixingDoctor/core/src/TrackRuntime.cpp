@@ -59,6 +59,9 @@ TrackRuntime::TrackRuntime(std::unique_ptr<ITelemetryClientTransport> customTran
 }
 
 TrackRuntime::~TrackRuntime() {
+    if (isOnWorkerThread()) {
+        std::abort();
+    }
     release();
     stop();
 }
@@ -110,6 +113,10 @@ void TrackRuntime::initClientCallbacks() {
 }
 
 void TrackRuntime::start(uint16_t sessionGroupId, const std::string& overrideSocketDir) {
+    if (isOnWorkerThread()) {
+        selfStopAttempts_.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
     if (!isValidGroupId(sessionGroupId)) {
         return;
     }
@@ -154,7 +161,23 @@ void TrackRuntime::startLocked(uint16_t sessionGroupId, const std::string& overr
     cachedSnapshot_.resolvedSocketPath = client_->resolvedSocketPath();
 }
 
+void TrackRuntime::requestStop() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(workerLifecycleMutex_);
+        if (workerRunning_) {
+            workerStop_.store(true, std::memory_order_release);
+        }
+    }
+    workerCv_.notify_all();
+    client_->requestStop();
+}
+
 void TrackRuntime::stop() noexcept {
+    if (isOnWorkerThread()) {
+        selfStopAttempts_.fetch_add(1u, std::memory_order_relaxed);
+        requestStop();
+        return;
+    }
     std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
     stopLocked();
 }
@@ -266,6 +289,10 @@ void TrackRuntime::releaseLocked() noexcept {
 }
 
 void TrackRuntime::setSessionGroup(uint16_t sessionGroupId) {
+    if (isOnWorkerThread()) {
+        selfStopAttempts_.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
     if (!isValidGroupId(sessionGroupId)) {
         return;
     }
@@ -549,14 +576,29 @@ void TrackRuntime::tapAudioDouble(const double* const* channelPtrs,
     }
 }
 
+bool TrackRuntime::isWorkerJoined() const noexcept {
+    return workerJoined_.load(std::memory_order_acquire);
+}
+
+uint64_t TrackRuntime::selfStopAttemptCount() const noexcept {
+    return selfStopAttempts_.load(std::memory_order_relaxed);
+}
+
+bool TrackRuntime::isOnWorkerThread() const noexcept {
+    std::lock_guard<std::mutex> lock(workerLifecycleMutex_);
+    return workerId_ != std::thread::id{} && workerId_ == std::this_thread::get_id();
+}
+
 void TrackRuntime::startWorker() {
     std::lock_guard<std::mutex> lock(workerLifecycleMutex_);
     if (workerRunning_) {
         return;
     }
-    workerStop_ = false;
+    workerStop_.store(false, std::memory_order_release);
     workerRunning_ = true;
+    workerJoined_.store(false, std::memory_order_release);
     worker_ = std::thread(&TrackRuntime::workerLoop, this);
+    workerId_ = worker_.get_id();
 }
 
 void TrackRuntime::stopWorker() noexcept {
@@ -565,18 +607,22 @@ void TrackRuntime::stopWorker() noexcept {
         if (!workerRunning_) {
             return;
         }
-        workerStop_ = true;
+        workerStop_.store(true, std::memory_order_release);
+        if (workerId_ == std::this_thread::get_id()) {
+            // Defensive guard: never detach or self-join from the worker thread itself.
+            selfStopAttempts_.fetch_add(1u, std::memory_order_relaxed);
+            workerCv_.notify_all();
+            return;
+        }
     }
     workerCv_.notify_all();
     if (worker_.joinable()) {
-        if (worker_.get_id() != std::this_thread::get_id()) {
-            worker_.join();
-        } else {
-            worker_.detach();
-        }
+        worker_.join();
     }
     std::lock_guard<std::mutex> lock(workerLifecycleMutex_);
+    workerId_ = std::thread::id{};
     workerRunning_ = false;
+    workerJoined_.store(true, std::memory_order_release);
 }
 
 bool TrackRuntime::hasPendingControlWorkLocked() const noexcept {
@@ -596,13 +642,13 @@ void TrackRuntime::workerLoop() {
         {
             std::unique_lock<std::mutex> lock(workerLifecycleMutex_);
             workerCv_.wait_for(lock, std::chrono::milliseconds(kWorkerTickMs), [this] {
-                if (workerStop_) {
+                if (workerStop_.load(std::memory_order_acquire)) {
                     return true;
                 }
                 std::lock_guard<std::mutex> metaLock(metaMutex_);
                 return hasPendingControlWorkLocked();
             });
-            if (workerStop_) {
+            if (workerStop_.load(std::memory_order_acquire)) {
                 break;
             }
         }
@@ -610,7 +656,7 @@ void TrackRuntime::workerLoop() {
         // Phase 0.3.2 strict ordering: flush any pending Register BEFORE MetadataUpdate/FeatureFrame/Heartbeat.
         {
             std::lock_guard<std::mutex> txCtrlLock(txControlMutex_);
-            while (!workerStop_) {
+            while (!workerStop_.load(std::memory_order_acquire)) {
                 bool needReg = false;
                 bool needMeta = false;
                 {

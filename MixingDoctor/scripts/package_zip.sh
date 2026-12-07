@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_ZIP="${1:-${ROOT_DIR}/../MixingDoctor-Phase0-Step0.3.2-FINAL.zip}"
+OUT_ZIP="${1:-${ROOT_DIR}/../MixingDoctor-Phase0-Step0.3.3-FINAL.zip}"
 
 python3 - "${ROOT_DIR}" "${OUT_ZIP}" << 'PY'
 import os

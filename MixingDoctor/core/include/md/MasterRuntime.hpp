@@ -62,6 +62,7 @@ public:
 
     [[nodiscard]] TransportBindStatus start(uint16_t sessionGroupId = 1,
                                             const std::string& overrideSocketDir = {});
+    void requestStop() noexcept;
     void stop() noexcept;
 
     [[nodiscard]] TransportBindStatus setSessionGroup(uint16_t sessionGroupId);
@@ -88,6 +89,8 @@ public:
     [[nodiscard]] uint16_t sessionGroupId() const noexcept;
     [[nodiscard]] IpcLifecycleState ipcState() const noexcept;
     [[nodiscard]] AudioLifecycleState audioState() const noexcept;
+    [[nodiscard]] bool isWorkerJoined() const noexcept;
+    [[nodiscard]] uint64_t selfStopAttemptCount() const noexcept;
 
 private:
     static constexpr uint64_t kAudioEnabledBit = uint64_t{1} << 63;
@@ -103,6 +106,7 @@ private:
 
     void startWorker();
     void stopWorker() noexcept;
+    [[nodiscard]] bool isOnWorkerThread() const noexcept;
     void workerLoop();
     void refreshSnapshot();
 
@@ -130,10 +134,13 @@ private:
     std::vector<float> drainL_;
     std::vector<float> drainR_;
 
-    std::mutex workerCvMutex_;
+    mutable std::mutex workerCvMutex_;
     std::condition_variable workerCv_;
     bool workerStop_ = false;
     bool workerRunning_ = false;
+    std::thread::id workerId_{};
+    std::atomic<bool> workerJoined_{true};
+    std::atomic<uint64_t> selfStopAttempts_{0};
     std::thread worker_;
 
     mutable std::mutex snapshotMutex_;

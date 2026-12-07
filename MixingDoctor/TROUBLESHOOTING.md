@@ -1,4 +1,4 @@
-# MIXING DOCTOR — Troubleshooting Guide (Phase 0 Step 0.3.2)
+# MIXING DOCTOR — Troubleshooting Guide (Phase 0 Step 0.3.3)
 
 ## 1. Logic Pro Does Not Show `MIXING DOCTOR TRACK` or `MASTER`
 1. Verify bundles exist and contain valid Mach-O binaries:

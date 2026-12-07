@@ -43,6 +43,7 @@ public:
 
     [[nodiscard]] virtual TransportBindStatus start(uint16_t sessionGroupId,
                                                     const std::string& overrideDir = {}) = 0;
+    virtual void requestStop() noexcept {}
     virtual void stop() noexcept = 0;
 
     [[nodiscard]] virtual bool sendToConnection(uint64_t connectionId,
@@ -65,6 +66,7 @@ public:
     virtual void setReconnectBackoffMs(int ms) noexcept { (void)ms; }
 
     virtual void start(uint16_t sessionGroupId, const std::string& overrideDir = {}) = 0;
+    virtual void requestStop() noexcept {}
     virtual void stop() noexcept = 0;
 
     [[nodiscard]] virtual bool sendPacket(protocol::MessageType type,

@@ -51,6 +51,8 @@ const ARCHIVE_FILES = [
   'MixingDoctor/tests/test_runtime_lifecycle.cpp',
   'MixingDoctor/tests/test_registration_race.cpp',
   'MixingDoctor/tests/test_plugin_state_lifecycle.cpp',
+  'MixingDoctor/tests/test_playhead_snapshot.cpp',
+  'MixingDoctor/tests/test_uds_lifecycle.cpp',
   'MixingDoctor/tests/sim_track_client.cpp',
   'MixingDoctor/tests/test_ipc_multiprocess.cpp',
   'MixingDoctor/tests/test_install_step0_3.sh',
@@ -67,19 +69,21 @@ const ARCHIVE_FILES = [
   'MixingDoctor/docs/PHASE0_STEP0_2.md',
   'MixingDoctor/docs/PHASE0_STEP0_3_1.md',
   'MixingDoctor/docs/PHASE0_STEP0_3_2.md',
+  'MixingDoctor/docs/PHASE0_STEP0_3_3.md',
 ];
 
 const VERIFIED_CHECKS = [
-  'GCC 12.2.0 (-std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Werror): 12/12 PASS under -O2, -O3, and UBSan',
-  'ThreadSanitizer (-fsanitize=thread): 11/11 unit, registration-race, state-lifecycle, registry, transport & audio suites PASS (0 races)',
+  'GCC 12.2.0 (-std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Werror): 14/14 PASS under -O2, -O3, and UBSan',
+  'ThreadSanitizer (-fsanitize=thread): 13/13 unit, playhead-seqlock, UDS-lifecycle, registration-race, state-lifecycle, registry & audio suites PASS (0 races)',
+  'test_playhead_snapshot & test_uds_lifecycle: concurrent UINT64_MAX wraparound + 400k stress (0 allocs) & L1-L12 shutdown/self-stop guards PASS',
   'test_audio_integrity: 600 TrackRuntime + 600 MasterRuntime pass-through combinations (0 allocs) PASS',
   'tests/test_install_step0_3.sh: 13/13 mocked transactional installer & SHA-256 backup/rollback tests PASS',
 ];
 
 const UNTESTED_ITEMS = [
-  'AppleClang / macOS arm64 compilation of JUCE 9.0.6 AUv2 .component bundles (requires macOS + Xcode + CMake).',
-  'auval -v aufx Mdtr MxDr and auval -v aufx Mdms MxDr validation (requires macOS).',
-  'Logic Pro 11 hosting (AUHostingServiceXPC_arrow AF_UNIX permissions, Group 2..4 state restore, save/reopen, null test).',
+  'AppleClang / macOS arm64 compilation of JUCE 9.0.6 AUv2 .component bundles for Step 0.3.3 (requires macOS + Xcode + CMake).',
+  'auval -v aufx Mdtr MxDr and auval -v aufx Mdms MxDr validation for Step 0.3.3 (requires macOS).',
+  'Logic Pro 11 hosting verification for Step 0.3.3 (historical note: Step 0.3.2 compiled and loaded in Logic Pro 11).',
 ];
 
 export default function App() {
@@ -89,7 +93,7 @@ export default function App() {
         <header className="border-b border-zinc-800 pb-6 flex flex-col gap-4">
           <div>
             <p className="text-xs uppercase tracking-widest text-zinc-400">
-              Phase 0 · Step 0.3.2 Stabilization Deliverables
+              Phase 0 · Step 0.3.3 Concurrency &amp; UDS Shutdown Deliverables
             </p>
             <h1 className="text-2xl font-semibold tracking-tight text-white mt-1">
               MIXING DOCTOR — AUv2 TRACK &amp; MASTER Plugins
@@ -100,16 +104,16 @@ export default function App() {
           </div>
           <div className="flex flex-wrap gap-3">
             <a
-              href="/MixingDoctor-Phase0-Step0.3.2-FINAL.zip"
-              download="MixingDoctor-Phase0-Step0.3.2-FINAL.zip"
+              href="/MixingDoctor-Phase0-Step0.3.3-FINAL.zip"
+              download="MixingDoctor-Phase0-Step0.3.3-FINAL.zip"
               className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-medium text-sm px-4 py-2.5 transition-colors"
             >
               <Download className="w-4 h-4" />
-              Download Source ZIP (Step 0.3.2)
+              Download Source ZIP (Step 0.3.3)
             </a>
             <a
-              href="/MixingDoctor-Phase0-Step0.3.2-FINAL-REPORT.txt"
-              download="MixingDoctor-Phase0-Step0.3.2-FINAL-REPORT.txt"
+              href="/MixingDoctor-Phase0-Step0.3.3-FINAL-REPORT.txt"
+              download="MixingDoctor-Phase0-Step0.3.3-FINAL-REPORT.txt"
               className="inline-flex items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-zinc-100 font-medium text-sm px-4 py-2.5 transition-colors"
             >
               <FileText className="w-4 h-4" />
@@ -152,7 +156,7 @@ export default function App() {
             <span>Build, Install &amp; Validate on Apple Silicon Mac</span>
           </div>
           <pre className="text-xs font-mono bg-zinc-950 border border-zinc-800 rounded-lg p-4 overflow-x-auto text-zinc-300">
-{`unzip MixingDoctor-Phase0-Step0.3.2-FINAL.zip
+{`unzip MixingDoctor-Phase0-Step0.3.3-FINAL.zip
 cd MixingDoctor
 chmod +x scripts/*.sh
 ./scripts/build_step0_3.sh

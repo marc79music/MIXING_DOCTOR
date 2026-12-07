@@ -51,6 +51,49 @@ ssize_t sendNoSigPipe(int fd, const void* buf, std::size_t len) noexcept {
 #endif
 }
 
+void closePipeLocked(int (&pipeFds)[2], std::mutex& wakeMutex) noexcept {
+    std::lock_guard<std::mutex> lock(wakeMutex);
+    if (pipeFds[0] >= 0) {
+        ::close(pipeFds[0]);
+        pipeFds[0] = -1;
+    }
+    if (pipeFds[1] >= 0) {
+        ::close(pipeFds[1]);
+        pipeFds[1] = -1;
+    }
+}
+
+void openPipeLocked(int (&pipeFds)[2], std::mutex& wakeMutex) noexcept {
+    closePipeLocked(pipeFds, wakeMutex);
+    int fds[2]{-1, -1};
+    if (::pipe(fds) == 0) {
+        if (!setNonBlockingAndCloexec(fds[0]) || !setNonBlockingAndCloexec(fds[1])) {
+            ::close(fds[0]);
+            ::close(fds[1]);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(wakeMutex);
+        pipeFds[0] = fds[0];
+        pipeFds[1] = fds[1];
+    }
+}
+
+void signalPipeLocked(const int (&pipeFds)[2], std::mutex& wakeMutex) noexcept {
+    std::lock_guard<std::mutex> lock(wakeMutex);
+    if (pipeFds[1] >= 0) {
+        const uint8_t b = 1;
+        (void)::write(pipeFds[1], &b, 1);
+    }
+}
+
+void drainPipeReadEnd(int readFd) noexcept {
+    if (readFd >= 0) {
+        std::array<uint8_t, 64> buf{};
+        while (::read(readFd, buf.data(), buf.size()) > 0) {
+        }
+    }
+}
+
 bool verifyPeerUid(int clientFd) noexcept {
     const uid_t myUid = ::geteuid();
 #if defined(__APPLE__)
@@ -240,16 +283,49 @@ SocketPathResolution resolveAndPrepareSocketPaths(uint16_t sessionGroupId,
 // ============================================================================
 
 UdsServer::~UdsServer() {
+    if (isOnWorkerThread()) {
+        // Destroying UdsServer from inside its own worker thread cannot safely join
+        // and would corrupt live member state or invoke std::terminate().
+        std::abort();
+    }
     stop();
 }
 
 void UdsServer::setCallbacks(ServerPacketCallback onPacket, ServerDisconnectCallback onDisconnect) {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
     onPacket_ = std::move(onPacket);
     onDisconnect_ = std::move(onDisconnect);
 }
 
+bool UdsServer::isOnWorkerThread() const noexcept {
+    std::lock_guard<std::mutex> lock(workerIdMutex_);
+    return workerId_ != std::thread::id{} && workerId_ == std::this_thread::get_id();
+}
+
+void UdsServer::openWakePipe() noexcept {
+    openPipeLocked(wakePipe_, wakeMutex_);
+}
+
+void UdsServer::closeWakePipe() noexcept {
+    closePipeLocked(wakePipe_, wakeMutex_);
+}
+
+void UdsServer::signalWakePipe() noexcept {
+    signalPipeLocked(wakePipe_, wakeMutex_);
+}
+
+void UdsServer::drainWakePipe() noexcept {
+    drainPipeReadEnd(wakePipe_[0]);
+}
+
 TransportBindStatus UdsServer::start(uint16_t sessionGroupId, const std::string& overrideDir) {
-    stop();
+    if (isOnWorkerThread()) {
+        selfStopAttempts_.fetch_add(1u, std::memory_order_relaxed);
+        return TransportBindStatus::SocketError;
+    }
+
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+    stopLocked();
 
     if (sessionGroupId < 1u || sessionGroupId > 4u) {
         std::lock_guard<std::mutex> lock(stateMutex_);
@@ -332,19 +408,54 @@ TransportBindStatus UdsServer::start(uint16_t sessionGroupId, const std::string&
         return TransportBindStatus::SocketError;
     }
 
+    openWakePipe();
     stopRequested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
     bindStatus_.store(TransportBindStatus::Ok, std::memory_order_release);
-    worker_ = std::thread(&UdsServer::runLoop, this);
+    workerActive_.store(true, std::memory_order_release);
+    workerJoined_.store(false, std::memory_order_release);
+
+    {
+        std::lock_guard<std::mutex> idLock(workerIdMutex_);
+        worker_ = std::thread(&UdsServer::runLoop, this);
+        workerId_ = worker_.get_id();
+    }
     return TransportBindStatus::Ok;
 }
 
+void UdsServer::requestStop() noexcept {
+    stopRequested_.store(true, std::memory_order_release);
+    signalWakePipe();
+}
+
 void UdsServer::stop() noexcept {
+    if (isOnWorkerThread()) {
+        // Safe self-stop degradation: request cooperative shutdown without detaching,
+        // without locking lifecycleMutex_, and without closing live fds under runLoop().
+        selfStopAttempts_.fetch_add(1u, std::memory_order_relaxed);
+        requestStop();
+        return;
+    }
+
+    std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+    stopLocked();
+}
+
+void UdsServer::stopLocked() noexcept {
     running_.store(false, std::memory_order_release);
     stopRequested_.store(true, std::memory_order_release);
-    if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
+    signalWakePipe();
+
+    if (worker_.joinable()) {
         worker_.join();
     }
+
+    {
+        std::lock_guard<std::mutex> idLock(workerIdMutex_);
+        workerId_ = std::thread::id{};
+    }
+    workerActive_.store(false, std::memory_order_release);
+    workerJoined_.store(true, std::memory_order_release);
 
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
@@ -365,6 +476,7 @@ void UdsServer::stop() noexcept {
     }
 
     cleanupSocketAndLock();
+    closeWakePipe();
 }
 
 void UdsServer::cleanupSocketAndLock() noexcept {
@@ -389,7 +501,8 @@ bool UdsServer::sendToConnection(uint64_t connectionId,
                                  uint32_t payloadBytes) {
     if (stopRequested_.load(std::memory_order_acquire) ||
         !running_.load(std::memory_order_acquire) ||
-        payloadBytes > protocol::kMaxPacketPayloadBytes) {
+        payloadBytes > protocol::kMaxPacketPayloadBytes ||
+        (payloadBytes > 0 && payload == nullptr)) {
         return false;
     }
 
@@ -401,6 +514,7 @@ bool UdsServer::sendToConnection(uint64_t connectionId,
     }
     auto bytes = serializePacket(type, txSeq_++, payload, payloadBytes);
     outboundQueue_.push_back(OutboundItem{connectionId, std::move(bytes)});
+    signalWakePipe();
     return true;
 }
 
@@ -422,6 +536,22 @@ std::string UdsServer::diagnosticLog() const {
     return diagnostic_;
 }
 
+bool UdsServer::isStopRequested() const noexcept {
+    return stopRequested_.load(std::memory_order_acquire);
+}
+
+bool UdsServer::hasActiveWorker() const noexcept {
+    return workerActive_.load(std::memory_order_acquire);
+}
+
+bool UdsServer::isWorkerJoined() const noexcept {
+    return workerJoined_.load(std::memory_order_acquire);
+}
+
+uint64_t UdsServer::selfStopAttemptCount() const noexcept {
+    return selfStopAttempts_.load(std::memory_order_relaxed);
+}
+
 void UdsServer::drainOutboundQueueIntoClients() {
     std::deque<OutboundItem> pending;
     {
@@ -440,6 +570,10 @@ void UdsServer::drainOutboundQueueIntoClients() {
 }
 
 void UdsServer::runLoop() {
+    {
+        std::lock_guard<std::mutex> idLock(workerIdMutex_);
+    }
+
     std::vector<pollfd> pollFds;
     std::vector<uint64_t> pollConnIds;
 
@@ -451,6 +585,13 @@ void UdsServer::runLoop() {
 
         pollFds.push_back(pollfd{listenFd_, POLLIN, 0});
         pollConnIds.push_back(0);
+
+        const bool hasWakePipe = (wakePipe_[0] >= 0);
+        if (hasWakePipe) {
+            pollFds.push_back(pollfd{wakePipe_[0], POLLIN, 0});
+            pollConnIds.push_back(0);
+        }
+        const std::size_t clientPollStart = pollFds.size();
 
         for (const auto& [id, conn] : clients_) {
             if (conn.fd < 0 || conn.closing) {
@@ -472,6 +613,10 @@ void UdsServer::runLoop() {
             break;
         }
 
+        if (hasWakePipe && (pollFds[1].revents & POLLIN) != 0) {
+            drainWakePipe();
+        }
+
         if (stopRequested_.load(std::memory_order_acquire)) {
             break;
         }
@@ -481,7 +626,10 @@ void UdsServer::runLoop() {
         }
 
         std::vector<uint64_t> closedIds;
-        for (std::size_t idx = 1; idx < pollFds.size(); ++idx) {
+        for (std::size_t idx = clientPollStart; idx < pollFds.size(); ++idx) {
+            if (stopRequested_.load(std::memory_order_acquire)) {
+                break;
+            }
             const uint64_t connId = pollConnIds[idx];
             auto it = clients_.find(connId);
             if (it == clients_.end()) {
@@ -494,7 +642,8 @@ void UdsServer::runLoop() {
                 if ((rev & (POLLIN | POLLHUP)) != 0) {
                     handleClientReadable(it->second);
                 }
-                if (!it->second.closing && (rev & POLLOUT) != 0) {
+                if (!stopRequested_.load(std::memory_order_acquire) &&
+                    !it->second.closing && (rev & POLLOUT) != 0) {
                     handleClientWritable(it->second);
                 }
             }
@@ -512,12 +661,22 @@ void UdsServer::runLoop() {
                 }
                 clients_.erase(it);
                 activeConnCount_.store(clients_.size(), std::memory_order_release);
-                if (onDisconnect_) {
-                    onDisconnect_(id);
+                if (!stopRequested_.load(std::memory_order_acquire)) {
+                    ServerDisconnectCallback discCb;
+                    {
+                        std::lock_guard<std::mutex> lock(callbackMutex_);
+                        discCb = onDisconnect_;
+                    }
+                    if (discCb) {
+                        discCb(id);
+                    }
                 }
             }
         }
     }
+
+    running_.store(false, std::memory_order_release);
+    workerActive_.store(false, std::memory_order_release);
 }
 
 void UdsServer::acceptPendingClients() {
@@ -566,8 +725,16 @@ void UdsServer::handleClientReadable(ClientConn& conn) {
                     conn.closing = true;
                     return;
                 }
-                if (onPacket_) {
-                    onPacket_(conn.id, pkt);
+                ServerPacketCallback pktCb;
+                {
+                    std::lock_guard<std::mutex> lock(callbackMutex_);
+                    pktCb = onPacket_;
+                }
+                if (pktCb) {
+                    pktCb(conn.id, pkt);
+                }
+                if (stopRequested_.load(std::memory_order_acquire)) {
+                    return;
                 }
             }
         } else if (n == 0) {
@@ -613,26 +780,44 @@ void UdsServer::handleClientWritable(ClientConn& conn) {
 // ============================================================================
 
 UdsClient::~UdsClient() {
+    if (isOnWorkerThread()) {
+        // Destroying UdsClient from inside its own worker thread cannot safely join
+        // and would corrupt live member state or invoke std::terminate().
+        std::abort();
+    }
     stop();
 }
 
 void UdsClient::setCallbacks(ClientPacketCallback onPacket, ClientStateCallback onStateChange) {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
     onPacket_ = std::move(onPacket);
     onStateChange_ = std::move(onStateChange);
 }
 
 void UdsClient::setReconnectBackoffMs(int ms) noexcept {
-    reconnectBackoffMs_ = std::clamp(ms, 20, 10000);
+    reconnectBackoffMs_.store(std::clamp(ms, 20, 10000), std::memory_order_release);
+}
+
+bool UdsClient::isOnWorkerThread() const noexcept {
+    std::lock_guard<std::mutex> lock(workerIdMutex_);
+    return workerId_ != std::thread::id{} && workerId_ == std::this_thread::get_id();
 }
 
 void UdsClient::start(uint16_t sessionGroupId, const std::string& overrideDir) {
-    stop();
+    if (isOnWorkerThread()) {
+        selfStopAttempts_.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+
+    std::unique_lock<std::mutex> lifeLock(lifecycleMutex_);
+    stopLocked();
 
     if (sessionGroupId < 1u || sessionGroupId > 4u) {
         {
             std::lock_guard<std::mutex> lock(txMutex_);
             socketPath_.clear();
         }
+        lifeLock.unlock();
         setState(ClientConnectionState::Disconnected);
         return;
     }
@@ -652,17 +837,68 @@ void UdsClient::start(uint16_t sessionGroupId, const std::string& overrideDir) {
     rxBuffer_.clear();
     droppedTxPackets_.store(0, std::memory_order_relaxed);
     stopRequested_.store(false, std::memory_order_release);
-    setState(ClientConnectionState::Disconnected);
-    worker_ = std::thread(&UdsClient::runLoop, this);
+    state_.store(ClientConnectionState::Disconnected, std::memory_order_release);
+    workerActive_.store(true, std::memory_order_release);
+    workerJoined_.store(false, std::memory_order_release);
+
+    {
+        std::lock_guard<std::mutex> idLock(workerIdMutex_);
+        worker_ = std::thread(&UdsClient::runLoop, this);
+        workerId_ = worker_.get_id();
+    }
 }
 
-void UdsClient::stop() noexcept {
+void UdsClient::requestStop() noexcept {
     stopRequested_.store(true, std::memory_order_release);
     signalWakePipe();
     txDrainedCv_.notify_all();
-    if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
+}
+
+void UdsClient::stop() noexcept {
+    if (isOnWorkerThread()) {
+        // Safe self-stop degradation: request cooperative shutdown without detaching,
+        // without locking lifecycleMutex_, and without closing live fds/buffers under runLoop().
+        selfStopAttempts_.fetch_add(1u, std::memory_order_relaxed);
+        requestStop();
+        return;
+    }
+
+    bool notifyDisconnected = false;
+    {
+        std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+        const ClientConnectionState prev = state_.load(std::memory_order_acquire);
+        stopLocked();
+        notifyDisconnected = (prev != ClientConnectionState::Disconnected);
+    }
+    if (notifyDisconnected) {
+        txDrainedCv_.notify_all();
+        ClientStateCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(callbackMutex_);
+            cb = onStateChange_;
+        }
+        if (cb) {
+            cb(ClientConnectionState::Disconnected);
+        }
+    }
+}
+
+void UdsClient::stopLocked() noexcept {
+    stopRequested_.store(true, std::memory_order_release);
+    signalWakePipe();
+    txDrainedCv_.notify_all();
+
+    if (worker_.joinable()) {
         worker_.join();
     }
+
+    {
+        std::lock_guard<std::mutex> idLock(workerIdMutex_);
+        workerId_ = std::thread::id{};
+    }
+    workerActive_.store(false, std::memory_order_release);
+    workerJoined_.store(true, std::memory_order_release);
+
     closeFd();
     closeWakePipe();
     {
@@ -672,7 +908,7 @@ void UdsClient::stop() noexcept {
     }
     txDrainedCv_.notify_all();
     rxBuffer_.clear();
-    setState(ClientConnectionState::Disconnected);
+    state_.store(ClientConnectionState::Disconnected, std::memory_order_release);
 }
 
 bool UdsClient::sendPacket(protocol::MessageType type,
@@ -722,12 +958,33 @@ uint64_t UdsClient::droppedTxPackets() const noexcept {
     return droppedTxPackets_.load(std::memory_order_relaxed);
 }
 
+bool UdsClient::isStopRequested() const noexcept {
+    return stopRequested_.load(std::memory_order_acquire);
+}
+
+bool UdsClient::hasActiveWorker() const noexcept {
+    return workerActive_.load(std::memory_order_acquire);
+}
+
+bool UdsClient::isWorkerJoined() const noexcept {
+    return workerJoined_.load(std::memory_order_acquire);
+}
+
+uint64_t UdsClient::selfStopAttemptCount() const noexcept {
+    return selfStopAttempts_.load(std::memory_order_relaxed);
+}
+
 void UdsClient::setState(ClientConnectionState next) {
     const ClientConnectionState prev = state_.exchange(next, std::memory_order_acq_rel);
     if (prev != next) {
         txDrainedCv_.notify_all();
-        if (onStateChange_) {
-            onStateChange_(next);
+        ClientStateCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(callbackMutex_);
+            cb = onStateChange_;
+        }
+        if (cb) {
+            cb(next);
         }
     }
 }
@@ -740,43 +997,19 @@ void UdsClient::closeFd() noexcept {
 }
 
 void UdsClient::openWakePipe() noexcept {
-    closeWakePipe();
-    int fds[2]{-1, -1};
-    if (::pipe(fds) == 0) {
-        if (!setNonBlockingAndCloexec(fds[0]) || !setNonBlockingAndCloexec(fds[1])) {
-            ::close(fds[0]);
-            ::close(fds[1]);
-            return;
-        }
-        wakePipe_[0] = fds[0];
-        wakePipe_[1] = fds[1];
-    }
+    openPipeLocked(wakePipe_, wakeMutex_);
 }
 
 void UdsClient::closeWakePipe() noexcept {
-    if (wakePipe_[0] >= 0) {
-        ::close(wakePipe_[0]);
-        wakePipe_[0] = -1;
-    }
-    if (wakePipe_[1] >= 0) {
-        ::close(wakePipe_[1]);
-        wakePipe_[1] = -1;
-    }
+    closePipeLocked(wakePipe_, wakeMutex_);
 }
 
 void UdsClient::signalWakePipe() noexcept {
-    if (wakePipe_[1] >= 0) {
-        const uint8_t b = 1;
-        (void)::write(wakePipe_[1], &b, 1);
-    }
+    signalPipeLocked(wakePipe_, wakeMutex_);
 }
 
 void UdsClient::drainWakePipe() noexcept {
-    if (wakePipe_[0] >= 0) {
-        std::array<uint8_t, 64> buf{};
-        while (::read(wakePipe_[0], buf.data(), buf.size()) > 0) {
-        }
-    }
+    drainPipeReadEnd(wakePipe_[0]);
 }
 
 bool UdsClient::tryConnectOnce() {
@@ -880,8 +1113,16 @@ bool UdsClient::readRx() {
                 if (pr == ParseResult::ProtocolError) {
                     return false;
                 }
-                if (onPacket_) {
-                    onPacket_(pkt);
+                ClientPacketCallback pktCb;
+                {
+                    std::lock_guard<std::mutex> lock(callbackMutex_);
+                    pktCb = onPacket_;
+                }
+                if (pktCb) {
+                    pktCb(pkt);
+                }
+                if (stopRequested_.load(std::memory_order_acquire)) {
+                    return true;
                 }
             }
         } else if (n == 0) {
@@ -899,12 +1140,19 @@ bool UdsClient::readRx() {
 }
 
 void UdsClient::runLoop() {
+    {
+        std::lock_guard<std::mutex> idLock(workerIdMutex_);
+    }
+
     bool everConnected = false;
 
     while (!stopRequested_.load(std::memory_order_acquire)) {
         if (fd_ < 0) {
             setState(everConnected ? ClientConnectionState::Reconnecting
                                    : ClientConnectionState::Connecting);
+            if (stopRequested_.load(std::memory_order_acquire)) {
+                break;
+            }
             if (tryConnectOnce()) {
                 everConnected = true;
                 rxBuffer_.clear();
@@ -913,16 +1161,32 @@ void UdsClient::runLoop() {
                     txQueue_.clear();
                     txHeadOffset_ = 0;
                 }
+                if (stopRequested_.load(std::memory_order_acquire)) {
+                    break;
+                }
                 setState(ClientConnectionState::Connected);
                 continue;
             }
 
-            // Sleep in bounded slices so cooperative stop() exits quickly
-            int remainingMs = reconnectBackoffMs_;
-            while (remainingMs > 0 && !stopRequested_.load(std::memory_order_acquire)) {
-                const int slice = std::min(remainingMs, kPollTimeoutMs);
-                std::this_thread::sleep_for(std::chrono::milliseconds(slice));
-                remainingMs -= slice;
+            if (stopRequested_.load(std::memory_order_acquire)) {
+                break;
+            }
+
+            // Wait on wakePipe_ so stop() / requestStop() wakes reconnect backoff in <1 ms
+            const int waitMs = reconnectBackoffMs_.load(std::memory_order_acquire);
+            if (wakePipe_[0] >= 0) {
+                pollfd wakePfd{wakePipe_[0], POLLIN, 0};
+                const int r = ::poll(&wakePfd, 1, waitMs);
+                if (r > 0 && (wakePfd.revents & POLLIN) != 0) {
+                    drainWakePipe();
+                }
+            } else {
+                int remainingMs = waitMs;
+                while (remainingMs > 0 && !stopRequested_.load(std::memory_order_acquire)) {
+                    const int slice = std::min(remainingMs, kPollTimeoutMs);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+                    remainingMs -= slice;
+                }
             }
             continue;
         }
@@ -949,6 +1213,9 @@ void UdsClient::runLoop() {
                 std::lock_guard<std::mutex> lock(txMutex_);
                 closeFd();
             }
+            if (stopRequested_.load(std::memory_order_acquire)) {
+                break;
+            }
             setState(ClientConnectionState::Reconnecting);
             continue;
         }
@@ -968,6 +1235,9 @@ void UdsClient::runLoop() {
             if ((pfds[0].revents & (POLLIN | POLLHUP)) != 0) {
                 ok = readRx();
             }
+            if (stopRequested_.load(std::memory_order_acquire)) {
+                break;
+            }
             if (ok) {
                 bool shouldFlush = (pfds[0].revents & POLLOUT) != 0;
                 if (!shouldFlush) {
@@ -980,6 +1250,10 @@ void UdsClient::runLoop() {
             }
         }
 
+        if (stopRequested_.load(std::memory_order_acquire)) {
+            break;
+        }
+
         if (!ok) {
             {
                 std::lock_guard<std::mutex> lock(txMutex_);
@@ -988,6 +1262,8 @@ void UdsClient::runLoop() {
             setState(ClientConnectionState::Reconnecting);
         }
     }
+
+    workerActive_.store(false, std::memory_order_release);
 }
 
 } // namespace md

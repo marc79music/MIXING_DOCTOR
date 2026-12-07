@@ -11,6 +11,8 @@
 
 namespace md {
 
+struct PlayheadSeqlockTestAccess;
+
 struct PlayheadSnapshot {
     double dawTimeSec = 0.0;
     double bpm = 120.0;
@@ -200,21 +202,46 @@ public:
         return toRead;
     }
 
-    // Worker thread ONLY (lock-free seqlock consistent read without fences)
+    /**
+     * Worker thread ONLY: lock-free seqlock snapshot read, formally sound on
+     * weakly ordered architectures (ARM64) under the C++20 memory model and
+     * fully verifiable by ThreadSanitizer without standalone thread fences.
+     *
+     * Formal ordering proof (single writer, seq_cst total order S):
+     *  - All writes and reads of playheadSeq_ and the atomic payload fields use
+     *    std::memory_order_seq_cst, placing every operation into C++20's single
+     *    total modification/coherence-consistent order S ([atomics.order]/4).
+     *  - For write cycle m (writing even sequence 2m), the writer executes in
+     *    sequenced-before order:
+     *      W_m.odd = seq.store(2m - 1, seq_cst)
+     *      < W_m.payload[k].store(v_m[k], seq_cst)
+     *      < W_m.even = seq.store(2m, seq_cst).
+     *  - The reader executes in sequenced-before order:
+     *      R.s1 = seq.load(seq_cst)
+     *      < R.payload[k].load(seq_cst)
+     *      < R.s2 = seq.load(seq_cst).
+     *  - If R.s1 reads even 2m (from W_m.even) and R.s2 also reads 2m, then in S:
+     *      W_m.payload[k] < W_m.even < R.s1 < R.payload[k] < R.s2 < W_{m+1}.odd < W_{m+1}.payload[k].
+     *    By coherence-ordered-before in S, every R.payload[k] MUST read v_m[k]
+     *    from cycle m — torn or mixed-generation reads are impossible.
+     *  - On ARM64, seq_cst loads/stores map directly to RCsc LDAR/STLR
+     *    instructions with zero standalone fences; on TSan, all accesses are
+     *    instrumented atomic operations with zero -Wtsan diagnostics.
+     */
     bool tryReadLatestPlayhead(PlayheadSnapshot& out) const noexcept {
-        const uint64_t s1 = playheadSeq_.load(std::memory_order_acquire);
+        const uint64_t s1 = playheadSeq_.load(std::memory_order_seq_cst);
         if ((s1 & 1u) != 0u) {
             return false;
         }
         PlayheadSnapshot copy{};
-        copy.dawTimeSec = std::bit_cast<double>(playheadDawTimeBits_.load(std::memory_order_relaxed));
-        copy.bpm = std::bit_cast<double>(playheadBpmBits_.load(std::memory_order_relaxed));
-        copy.steadyTimestampNs = playheadSteadyNs_.load(std::memory_order_relaxed);
-        const uint8_t flags = playheadFlags_.load(std::memory_order_relaxed);
+        copy.dawTimeSec = std::bit_cast<double>(playheadDawTimeBits_.load(std::memory_order_seq_cst));
+        copy.bpm = std::bit_cast<double>(playheadBpmBits_.load(std::memory_order_seq_cst));
+        copy.steadyTimestampNs = playheadSteadyNs_.load(std::memory_order_seq_cst);
+        const uint8_t flags = playheadFlags_.load(std::memory_order_seq_cst);
         copy.isPlaying = (flags & 1u) != 0u;
         copy.dawTimeValid = (flags & 2u) != 0u;
 
-        const uint64_t s2 = playheadSeq_.load(std::memory_order_acquire);
+        const uint64_t s2 = playheadSeq_.load(std::memory_order_seq_cst);
         if (s1 != s2) {
             return false;
         }
@@ -223,16 +250,23 @@ public:
     }
 
 private:
+    friend struct PlayheadSeqlockTestAccess;
+
+    static_assert(std::atomic<uint64_t>::is_always_lock_free,
+                  "Playhead seqlock requires lock-free std::atomic<uint64_t>");
+    static_assert(std::atomic<uint8_t>::is_always_lock_free,
+                  "Playhead seqlock requires lock-free std::atomic<uint8_t>");
+
     void updatePlayheadLockFree(const PlayheadSnapshot& playhead) noexcept {
         const uint64_t s = playheadSeq_.load(std::memory_order_relaxed);
-        playheadSeq_.store(s + 1u, std::memory_order_release);
-        playheadDawTimeBits_.store(std::bit_cast<uint64_t>(playhead.dawTimeSec), std::memory_order_relaxed);
-        playheadBpmBits_.store(std::bit_cast<uint64_t>(playhead.bpm), std::memory_order_relaxed);
-        playheadSteadyNs_.store(playhead.steadyTimestampNs, std::memory_order_relaxed);
+        playheadSeq_.store(s + 1u, std::memory_order_seq_cst);
+        playheadDawTimeBits_.store(std::bit_cast<uint64_t>(playhead.dawTimeSec), std::memory_order_seq_cst);
+        playheadBpmBits_.store(std::bit_cast<uint64_t>(playhead.bpm), std::memory_order_seq_cst);
+        playheadSteadyNs_.store(playhead.steadyTimestampNs, std::memory_order_seq_cst);
         const uint8_t flags = static_cast<uint8_t>((playhead.isPlaying ? 1u : 0u) |
                                                    (playhead.dawTimeValid ? 2u : 0u));
-        playheadFlags_.store(flags, std::memory_order_relaxed);
-        playheadSeq_.store(s + 2u, std::memory_order_release);
+        playheadFlags_.store(flags, std::memory_order_seq_cst);
+        playheadSeq_.store(s + 2u, std::memory_order_seq_cst);
     }
 
     std::size_t numChannels_ = 0;

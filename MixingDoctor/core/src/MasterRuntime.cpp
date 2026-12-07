@@ -50,11 +50,18 @@ MasterRuntime::MasterRuntime()
 }
 
 MasterRuntime::~MasterRuntime() {
+    if (isOnWorkerThread()) {
+        std::abort();
+    }
     release();
     stop();
 }
 
 TransportBindStatus MasterRuntime::start(uint16_t sessionGroupId, const std::string& overrideSocketDir) {
+    if (isOnWorkerThread()) {
+        selfStopAttempts_.fetch_add(1u, std::memory_order_relaxed);
+        return TransportBindStatus::SocketError;
+    }
     std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
     return startLocked(sessionGroupId, overrideSocketDir);
 }
@@ -91,7 +98,23 @@ TransportBindStatus MasterRuntime::startLocked(uint16_t sessionGroupId,
     return st;
 }
 
+void MasterRuntime::requestStop() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(workerCvMutex_);
+        if (workerRunning_) {
+            workerStop_ = true;
+        }
+    }
+    workerCv_.notify_all();
+    server_.requestStop();
+}
+
 void MasterRuntime::stop() noexcept {
+    if (isOnWorkerThread()) {
+        selfStopAttempts_.fetch_add(1u, std::memory_order_relaxed);
+        requestStop();
+        return;
+    }
     std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
     stopLocked();
 }
@@ -112,6 +135,10 @@ void MasterRuntime::stopLocked() noexcept {
 }
 
 TransportBindStatus MasterRuntime::setSessionGroup(uint16_t sessionGroupId) {
+    if (isOnWorkerThread()) {
+        selfStopAttempts_.fetch_add(1u, std::memory_order_relaxed);
+        return TransportBindStatus::SocketError;
+    }
     if (sessionGroupId < 1u || sessionGroupId > 4u) {
         return TransportBindStatus::SocketError;
     }
@@ -279,6 +306,19 @@ AudioLifecycleState MasterRuntime::audioState() const noexcept {
     return audioState_.load(std::memory_order_acquire);
 }
 
+bool MasterRuntime::isWorkerJoined() const noexcept {
+    return workerJoined_.load(std::memory_order_acquire);
+}
+
+uint64_t MasterRuntime::selfStopAttemptCount() const noexcept {
+    return selfStopAttempts_.load(std::memory_order_relaxed);
+}
+
+bool MasterRuntime::isOnWorkerThread() const noexcept {
+    std::lock_guard<std::mutex> lock(workerCvMutex_);
+    return workerId_ != std::thread::id{} && workerId_ == std::this_thread::get_id();
+}
+
 void MasterRuntime::startWorker() {
     std::lock_guard<std::mutex> lock(workerCvMutex_);
     if (workerRunning_) {
@@ -286,7 +326,9 @@ void MasterRuntime::startWorker() {
     }
     workerStop_ = false;
     workerRunning_ = true;
+    workerJoined_.store(false, std::memory_order_release);
     worker_ = std::thread(&MasterRuntime::workerLoop, this);
+    workerId_ = worker_.get_id();
 }
 
 void MasterRuntime::stopWorker() noexcept {
@@ -296,17 +338,21 @@ void MasterRuntime::stopWorker() noexcept {
             return;
         }
         workerStop_ = true;
+        if (workerId_ == std::this_thread::get_id()) {
+            // Defensive guard: never detach or self-join from the worker thread itself.
+            selfStopAttempts_.fetch_add(1u, std::memory_order_relaxed);
+            workerCv_.notify_all();
+            return;
+        }
     }
     workerCv_.notify_all();
     if (worker_.joinable()) {
-        if (worker_.get_id() != std::this_thread::get_id()) {
-            worker_.join();
-        } else {
-            worker_.detach();
-        }
+        worker_.join();
     }
     std::lock_guard<std::mutex> lock(workerCvMutex_);
+    workerId_ = std::thread::id{};
     workerRunning_ = false;
+    workerJoined_.store(true, std::memory_order_release);
 }
 
 void MasterRuntime::workerLoop() {

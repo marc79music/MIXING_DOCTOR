@@ -34,7 +34,16 @@ struct SocketPathResolution {
 /**
  * Non-realtime AF_UNIX SOCK_STREAM server with flock() lock-file arbitration,
  * peer UID verification (getpeereid on macOS / SO_PEERCRED on Linux),
- * bounded poll() timeouts, and cooperative shutdown.
+ * bounded poll() + wake pipe, and explicit external-owner shutdown semantics.
+ *
+ * Lifecycle & thread-ownership policy:
+ *  - start() / stop() / ~UdsServer() are serialized on external owner threads
+ *    under lifecycleMutex_.
+ *  - requestStop() is non-blocking and safe from ANY thread (including callbacks).
+ *  - Calling stop() or start() from the server's own worker thread is detected
+ *    and safely degraded/rejected without joining, detaching, or closing active
+ *    file descriptors; final join() and fd cleanup always execute on an external
+ *    owner thread via stop() or ~UdsServer().
  */
 class UdsServer final : public ITelemetryServerTransport {
 public:
@@ -48,6 +57,7 @@ public:
 
     [[nodiscard]] TransportBindStatus start(uint16_t sessionGroupId,
                                             const std::string& overrideDir = {}) override;
+    void requestStop() noexcept override;
     void stop() noexcept override;
 
     [[nodiscard]] bool sendToConnection(uint64_t connectionId,
@@ -59,6 +69,10 @@ public:
     [[nodiscard]] TransportBindStatus lastBindStatus() const noexcept override;
     [[nodiscard]] std::size_t activeConnectionCount() const noexcept;
     [[nodiscard]] std::string diagnosticLog() const;
+    [[nodiscard]] bool isStopRequested() const noexcept;
+    [[nodiscard]] bool hasActiveWorker() const noexcept;
+    [[nodiscard]] bool isWorkerJoined() const noexcept;
+    [[nodiscard]] uint64_t selfStopAttemptCount() const noexcept;
 
 private:
     struct ClientConn {
@@ -70,6 +84,12 @@ private:
         bool closing = false;
     };
 
+    void stopLocked() noexcept;
+    [[nodiscard]] bool isOnWorkerThread() const noexcept;
+    void openWakePipe() noexcept;
+    void closeWakePipe() noexcept;
+    void signalWakePipe() noexcept;
+    void drainWakePipe() noexcept;
     void runLoop();
     void acceptPendingClients();
     void handleClientReadable(ClientConn& conn);
@@ -77,11 +97,17 @@ private:
     void drainOutboundQueueIntoClients();
     void cleanupSocketAndLock() noexcept;
 
+    mutable std::mutex lifecycleMutex_;
+    mutable std::mutex workerIdMutex_;
+    mutable std::mutex callbackMutex_;
+    mutable std::mutex wakeMutex_;
+
     ServerPacketCallback onPacket_;
     ServerDisconnectCallback onDisconnect_;
 
     int listenFd_ = -1;
     int lockFd_ = -1;
+    int wakePipe_[2]{-1, -1};
     bool ownsSocketAndLock_ = false;
     uint32_t txSeq_ = 1;
     uint64_t nextConnId_ = 1;
@@ -92,7 +118,11 @@ private:
 
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> running_{false};
+    std::atomic<bool> workerActive_{false};
+    std::atomic<bool> workerJoined_{true};
+    std::atomic<uint64_t> selfStopAttempts_{0};
     std::atomic<std::size_t> activeConnCount_{0};
+    std::thread::id workerId_{};
     std::thread worker_;
 
     mutable std::mutex stateMutex_;
@@ -107,13 +137,17 @@ private:
 
 /**
  * Non-realtime AF_UNIX SOCK_STREAM auto-reconnecting client.
- * Never blocks indefinitely; uses bounded poll() + wake pipe + cooperative join().
+ * Never blocks indefinitely; uses bounded poll() + wake pipe + explicit external-owner join().
  *
- * Producer safety:
+ * Producer & lifecycle safety:
  *  - sendPacket() is multi-producer thread-safe (MPSC): callers acquire txMutex_,
  *    re-check connection/stop state under txMutex_ (eliminating TOCTOU races with
  *    disconnect/stop), serialize sequence assignment & enqueueing, and signal wakePipe_.
- *  - Single I/O worker thread flushes txQueue_ under txMutex_.
+ *  - start() / stop() / ~UdsClient() serialize on external owner threads under lifecycleMutex_.
+ *  - requestStop() is non-blocking and safe from ANY thread (including callbacks).
+ *  - Calling stop() or start() from the client's own worker thread is detected and
+ *    safely degraded/rejected without joining, detaching, or closing active fds/buffers;
+ *    final join() and cleanup always execute on an external owner thread.
  */
 class UdsClient final : public ITelemetryClientTransport {
 public:
@@ -127,6 +161,7 @@ public:
     void setReconnectBackoffMs(int ms) noexcept override;
 
     void start(uint16_t sessionGroupId, const std::string& overrideDir = {}) override;
+    void requestStop() noexcept override;
     void stop() noexcept override;
 
     [[nodiscard]] bool sendPacket(protocol::MessageType type,
@@ -137,8 +172,14 @@ public:
     [[nodiscard]] ClientConnectionState connectionState() const noexcept override;
     [[nodiscard]] std::string resolvedSocketPath() const override;
     [[nodiscard]] uint64_t droppedTxPackets() const noexcept override;
+    [[nodiscard]] bool isStopRequested() const noexcept;
+    [[nodiscard]] bool hasActiveWorker() const noexcept;
+    [[nodiscard]] bool isWorkerJoined() const noexcept;
+    [[nodiscard]] uint64_t selfStopAttemptCount() const noexcept;
 
 private:
+    void stopLocked() noexcept;
+    [[nodiscard]] bool isOnWorkerThread() const noexcept;
     void runLoop();
     void setState(ClientConnectionState next);
     bool tryConnectOnce();
@@ -150,6 +191,11 @@ private:
     bool flushTx();
     bool readRx();
 
+    mutable std::mutex lifecycleMutex_;
+    mutable std::mutex workerIdMutex_;
+    mutable std::mutex callbackMutex_;
+    mutable std::mutex wakeMutex_;
+
     ClientPacketCallback onPacket_;
     ClientStateCallback onStateChange_;
 
@@ -159,10 +205,14 @@ private:
 
     int fd_ = -1;
     int wakePipe_[2]{-1, -1};
-    int reconnectBackoffMs_ = 1000;
+    std::atomic<int> reconnectBackoffMs_{1000};
     std::atomic<ClientConnectionState> state_{ClientConnectionState::Disconnected};
     std::atomic<bool> stopRequested_{false};
+    std::atomic<bool> workerActive_{false};
+    std::atomic<bool> workerJoined_{true};
+    std::atomic<uint64_t> selfStopAttempts_{0};
     std::atomic<uint64_t> droppedTxPackets_{0};
+    std::thread::id workerId_{};
     std::thread worker_;
 
     mutable std::mutex txMutex_;

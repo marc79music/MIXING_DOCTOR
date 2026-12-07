@@ -1,4 +1,4 @@
-# MIXING DOCTOR — Build Instructions (Phase 0 Step 0.3.2)
+# MIXING DOCTOR — Build Instructions (Phase 0 Step 0.3.3)
 
 ## 1. Prerequisites (macOS Apple Silicon)
 - macOS 13.0 or later on Apple Silicon (`arm64`)
@@ -45,7 +45,7 @@ The transactional installer:
 ```
 
 ## 5. Core-Only Build & Installer Tests (Linux / Non-AU Hosts)
-When building on Linux (`cmake` present or direct `g++`/`clang++`), AUv2 bundles are skipped automatically while `MixingDoctorCore` and all 12 unit/integration test binaries (including `test_audio_integrity`, `test_plugin_runtime`, `test_runtime_lifecycle`, `test_registration_race`, `test_plugin_state_lifecycle`, and `test_ipc_multiprocess`) compile and run:
+When building on Linux (`cmake` present or direct `g++`/`clang++`), AUv2 bundles are skipped automatically while `MixingDoctorCore` and all 14 unit/integration test binaries (including `test_playhead_snapshot`, `test_uds_lifecycle`, `test_audio_integrity`, `test_plugin_runtime`, `test_runtime_lifecycle`, `test_registration_race`, `test_plugin_state_lifecycle`, and `test_ipc_multiprocess`) compile and run:
 ```bash
 ./scripts/build_step0_3.sh
 ```
@@ -54,11 +54,11 @@ Or via direct `g++` (example `-O2`; repeat with `-O3`, `-O1 -g -fsanitize=undefi
 mkdir -p build_manual
 SRCS="core/src/Uuid.cpp core/src/BasicAnalyzer.cpp core/src/UdsTransport.cpp core/src/SessionRegistry.cpp core/src/TrackRuntime.cpp core/src/MasterRuntime.cpp"
 FLAGS="-std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Werror -Icore/include -pthread"
-for t in test_protocol_layout test_uuid test_spsc_ring_buffer test_basic_analyzer test_session_registry test_uds_transport test_audio_integrity test_plugin_runtime test_runtime_lifecycle test_registration_race test_plugin_state_lifecycle sim_track_client; do
+for t in test_protocol_layout test_uuid test_spsc_ring_buffer test_basic_analyzer test_session_registry test_uds_transport test_audio_integrity test_plugin_runtime test_runtime_lifecycle test_registration_race test_plugin_state_lifecycle test_playhead_snapshot test_uds_lifecycle sim_track_client; do
   g++ $FLAGS $SRCS tests/${t}.cpp -o build_manual/${t}
 done
 g++ $FLAGS -DMD_SIM_CLIENT_PATH=\"$(pwd)/build_manual/sim_track_client\" $SRCS tests/test_ipc_multiprocess.cpp -o build_manual/test_ipc_multiprocess
-for t in test_protocol_layout test_uuid test_spsc_ring_buffer test_basic_analyzer test_session_registry test_uds_transport test_audio_integrity test_plugin_runtime test_runtime_lifecycle test_registration_race test_plugin_state_lifecycle test_ipc_multiprocess; do
+for t in test_protocol_layout test_uuid test_spsc_ring_buffer test_basic_analyzer test_session_registry test_uds_transport test_audio_integrity test_plugin_runtime test_runtime_lifecycle test_registration_race test_plugin_state_lifecycle test_playhead_snapshot test_uds_lifecycle test_ipc_multiprocess; do
   ./build_manual/${t}
 done
 ```
