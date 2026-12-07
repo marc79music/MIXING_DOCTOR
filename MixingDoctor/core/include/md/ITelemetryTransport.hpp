@@ -61,15 +61,23 @@ class ITelemetryClientTransport {
 public:
     virtual ~ITelemetryClientTransport() = default;
 
+    virtual void setCallbacks(ClientPacketCallback onPacket, ClientStateCallback onStateChange) = 0;
+    virtual void setReconnectBackoffMs(int ms) noexcept { (void)ms; }
+
     virtual void start(uint16_t sessionGroupId, const std::string& overrideDir = {}) = 0;
     virtual void stop() noexcept = 0;
 
     [[nodiscard]] virtual bool sendPacket(protocol::MessageType type,
                                           const void* payload,
                                           uint32_t payloadBytes) = 0;
+    virtual bool waitUntilTxDrained(int timeoutMs) noexcept {
+        (void)timeoutMs;
+        return true;
+    }
 
     [[nodiscard]] virtual ClientConnectionState connectionState() const noexcept = 0;
     [[nodiscard]] virtual std::string resolvedSocketPath() const = 0;
+    [[nodiscard]] virtual uint64_t droppedTxPackets() const noexcept { return 0; }
 };
 
 } // namespace md

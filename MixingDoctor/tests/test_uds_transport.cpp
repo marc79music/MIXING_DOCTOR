@@ -12,6 +12,7 @@
 #include <sys/un.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -87,6 +88,9 @@ int main() {
                         runtimeId.copyTo(reg.runtimeInstanceId);
                         sharedUid.copyTo(reg.persistentTrackUid);
                         std::strncpy(reg.trackName, name, sizeof(reg.trackName) - 1);
+                        reg.sampleRate = 48000;
+                        reg.numChannels = 2;
+                        reg.sessionGroupId = 1;
                         reg.flags = protocol::RegistrationFlags::kHasName;
                         (void)client.sendPacket(protocol::MessageType::Register, &reg, sizeof(reg));
                     }
@@ -151,6 +155,106 @@ int main() {
 
         MD_EXPECT_TRUE(waitUntil([&] { return server.activeConnectionCount() == 0u; }));
         ::close(rawFd);
+        server.stop();
+    }
+
+    // 3. Invalid session groups (0 and 5) strictly rejected (never clamped)
+    {
+        MD_EXPECT_TRUE(!resolveAndPrepareSocketPaths(0, dir1).valid);
+        MD_EXPECT_TRUE(!resolveAndPrepareSocketPaths(5, dir1).valid);
+
+        UdsServer server;
+        MD_EXPECT_EQ(server.start(0, dir1), TransportBindStatus::SocketError);
+        MD_EXPECT_EQ(server.start(5, dir1), TransportBindStatus::SocketError);
+    }
+
+    // 4. MPSC concurrent UdsClient::sendPacket() safety & monotonic sequence integrity
+    {
+        UdsServer server;
+        SessionRegistry registry;
+        std::atomic<uint64_t> rxFrames{0};
+        std::atomic<bool> seqOrdered{true};
+        uint32_t lastSeq = 0;
+
+        server.setCallbacks(
+            [&](uint64_t connId, const RawPacket& pkt) {
+                if (pkt.header.sequenceNumber <= lastSeq) {
+                    seqOrdered.store(false, std::memory_order_relaxed);
+                }
+                lastSeq = pkt.header.sequenceNumber;
+                if (pkt.header.messageType ==
+                    static_cast<uint16_t>(protocol::MessageType::FeatureFrame)) {
+                    rxFrames.fetch_add(1, std::memory_order_relaxed);
+                }
+                std::optional<protocol::MasterControlAckPayloadV1> ack;
+                if (registry.handlePacket(connId, pkt, SessionRegistry::steadyNowNs(), ack) &&
+                    ack.has_value()) {
+                    (void)server.sendToConnection(
+                        connId, protocol::MessageType::MasterControlAck, &*ack, sizeof(*ack));
+                }
+            },
+            [&](uint64_t connId) { registry.onConnectionClosed(connId); });
+
+        MD_EXPECT_EQ(server.start(3, dir1), TransportBindStatus::Ok);
+
+        UdsClient client;
+        client.setReconnectBackoffMs(30);
+        const Uuid rId = Uuid::generateV4();
+        const Uuid pId = Uuid::generateV4();
+        std::atomic<bool> connected{false};
+        client.setCallbacks(
+            [](const RawPacket&) {},
+            [&](ClientConnectionState st) {
+                connected.store(st == ClientConnectionState::Connected, std::memory_order_release);
+            });
+        client.start(3, dir1);
+        MD_EXPECT_TRUE(waitUntil([&] { return connected.load(std::memory_order_acquire); }));
+
+        protocol::TrackRegistrationPayloadV1 reg{};
+        rId.copyTo(reg.runtimeInstanceId);
+        pId.copyTo(reg.persistentTrackUid);
+        std::strncpy(reg.trackName, "MPSC Track", sizeof(reg.trackName) - 1);
+        reg.sampleRate = 48000;
+        reg.numChannels = 2;
+        reg.sessionGroupId = 3;
+        reg.flags = protocol::RegistrationFlags::kHasName;
+        MD_EXPECT_TRUE(client.sendPacket(protocol::MessageType::Register, &reg, sizeof(reg)));
+        MD_EXPECT_TRUE(waitUntil([&] { return registry.trackCount() == 1u; }));
+
+        std::atomic<uint64_t> acceptedFrames{0};
+        std::vector<std::thread> producers;
+        for (int t = 0; t < 4; ++t) {
+            producers.emplace_back([&] {
+                for (int i = 0; i < 20; ++i) {
+                    protocol::TrackFeaturePayloadV1 f{};
+                    rId.copyTo(f.runtimeInstanceId);
+                    pId.copyTo(f.persistentTrackUid);
+                    f.sampleRate = 48000;
+                    f.numChannels = 2;
+                    f.rmsDb[0] = -18.0f;
+                    f.rmsDb[1] = -18.0f;
+                    f.peakDb[0] = -6.0f;
+                    f.peakDb[1] = -6.0f;
+                    if (client.sendPacket(protocol::MessageType::FeatureFrame, &f, sizeof(f))) {
+                        acceptedFrames.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            });
+        }
+        for (auto& th : producers) {
+            th.join();
+        }
+
+        MD_EXPECT_TRUE(client.waitUntilTxDrained(1000));
+        MD_EXPECT_TRUE(waitUntil([&] {
+            return rxFrames.load(std::memory_order_relaxed) ==
+                   acceptedFrames.load(std::memory_order_relaxed);
+        }));
+        MD_EXPECT_TRUE(seqOrdered.load(std::memory_order_relaxed));
+        MD_EXPECT_EQ(rxFrames.load(), 80u);
+
+        client.stop();
         server.stop();
     }
 

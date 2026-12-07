@@ -5,15 +5,10 @@
 
 namespace md::plugin {
 
-namespace {
-constexpr auto kDefaultStartupGracePeriod = std::chrono::milliseconds(200);
-} // namespace
-
 MasterPluginProcessor::MasterPluginProcessor()
     : AudioProcessor(BusesProperties()
                          .withInput("Input", juce::AudioChannelSet::stereo(), true)
                          .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      constructedAt_(std::chrono::steady_clock::now()),
       handle_(std::make_shared<ProcessorHandle<MasterPluginProcessor>>()) {
     sessionGroupParam_ = new juce::AudioParameterInt(
         juce::ParameterID{"sessionGroup", 1},
@@ -38,7 +33,7 @@ MasterPluginProcessor::~MasterPluginProcessor() {
     }
     timerBridge_->stopSafely(timerBridge_);
     runtime_.release();
-    runtime_.stop();
+    stateController_.beginShutdown([this] { runtime_.stop(); });
 }
 
 const juce::String MasterPluginProcessor::getName() const {
@@ -118,15 +113,11 @@ void MasterPluginProcessor::processBlockBypassed(juce::AudioBuffer<double>& buff
 }
 
 void MasterPluginProcessor::getStateInformation(juce::MemoryBlock& destData) {
-    uint16_t grp = 1;
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        if (hasPendingParamSync_) {
-            grp = pendingGroup_;
-        } else {
-            grp = static_cast<uint16_t>(std::clamp(sessionGroupParam_->get(), 1, 4));
-        }
-    }
+    const uint16_t paramGrp =
+        (sessionGroupParam_ != nullptr)
+            ? static_cast<uint16_t>(std::clamp(sessionGroupParam_->get(), 1, 4))
+            : uint16_t{1};
+    const uint16_t grp = stateController_.getStateGroup(paramGrp);
     saveMasterStateXml(destData, grp);
 }
 
@@ -134,68 +125,49 @@ void MasterPluginProcessor::setStateInformation(const void* data, int sizeInByte
     uint16_t loadedGroup = 1;
     loadMasterStateXml(data, sizeInBytes, loadedGroup);
 
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        pendingGroup_ = loadedGroup;
-        hasPendingParamSync_ = true;
-        stateRestored_ = true;
-        appliedGroup_ = loadedGroup;
-        if (!runtimeStarted_) {
-            runtimeStarted_ = true;
-            (void)runtime_.start(loadedGroup);
-        } else {
-            (void)runtime_.setSessionGroup(loadedGroup);
-        }
-    }
+    const uint64_t stateGen = stateController_.onSetStateInformation(loadedGroup);
+    stateController_.reconcileFromStateLoad(
+        [this](uint16_t grp) { (void)runtime_.start(grp); },
+        [this](uint16_t grp) { (void)runtime_.setSessionGroup(grp); });
 
     if (auto* mm = juce::MessageManager::getInstanceWithoutCreating();
         mm != nullptr && mm->isThisTheMessageThread()) {
-        applyPendingStateOnMessageThread();
+        applyPendingStateOnMessageThread(stateGen);
     } else if (mm != nullptr) {
         auto h = handle_;
-        juce::MessageManager::callAsync([h] {
+        juce::MessageManager::callAsync([h, stateGen] {
             std::lock_guard<std::mutex> lock(h->mutex);
             if (h->owner != nullptr) {
-                h->owner->applyPendingStateOnMessageThread();
+                h->owner->applyPendingStateOnMessageThread(stateGen);
             }
         });
     }
 }
 
-void MasterPluginProcessor::applyPendingStateOnMessageThread() {
-    uint16_t groupToApply = 1;
-    bool shouldApplyParam = false;
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        if (hasPendingParamSync_) {
-            groupToApply = pendingGroup_;
-            hasPendingParamSync_ = false;
-            shouldApplyParam = true;
-        }
+void MasterPluginProcessor::applyPendingStateOnMessageThread(
+    std::optional<uint64_t> expectedGeneration) {
+    const auto sync = stateController_.beginParamSync(expectedGeneration);
+    if (!sync.has_value()) {
+        return;
     }
-    if (shouldApplyParam && sessionGroupParam_ != nullptr) {
-        *sessionGroupParam_ = static_cast<int>(groupToApply);
+    if (sessionGroupParam_ != nullptr) {
+        *sessionGroupParam_ = static_cast<int>(sync->group);
     }
+    stateController_.finishParamSync(sync->generation);
 }
 
 void MasterPluginProcessor::onTimerTick() {
-    applyPendingStateOnMessageThread();
+    applyPendingStateOnMessageThread(std::nullopt);
 
-    const uint16_t paramGroup = static_cast<uint16_t>(std::clamp(sessionGroupParam_->get(), 1, 4));
-    std::lock_guard<std::mutex> lock(stateMutex_);
-    if (!runtimeStarted_) {
-        const bool graceElapsed =
-            (std::chrono::steady_clock::now() - constructedAt_) >= kDefaultStartupGracePeriod;
-        if (stateRestored_ || paramGroup != 1u || graceElapsed) {
-            const uint16_t initialGroup = stateRestored_ ? pendingGroup_ : paramGroup;
-            appliedGroup_ = initialGroup;
-            runtimeStarted_ = true;
-            (void)runtime_.start(initialGroup);
-        }
-    } else if (!hasPendingParamSync_ && paramGroup != appliedGroup_) {
-        appliedGroup_ = paramGroup;
-        (void)runtime_.setSessionGroup(paramGroup);
-    }
+    const uint16_t paramGroup =
+        (sessionGroupParam_ != nullptr)
+            ? static_cast<uint16_t>(std::clamp(sessionGroupParam_->get(), 1, 4))
+            : uint16_t{1};
+
+    stateController_.reconcileOnTimer(
+        paramGroup,
+        [this](uint16_t grp) { (void)runtime_.start(grp); },
+        [this](uint16_t grp) { (void)runtime_.setSessionGroup(grp); });
 }
 
 juce::AudioProcessorEditor* MasterPluginProcessor::createEditor() {

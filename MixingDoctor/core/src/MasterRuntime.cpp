@@ -61,18 +61,22 @@ TransportBindStatus MasterRuntime::start(uint16_t sessionGroupId, const std::str
 
 TransportBindStatus MasterRuntime::startLocked(uint16_t sessionGroupId,
                                                const std::string& overrideSocketDir) {
+    if (sessionGroupId < 1u || sessionGroupId > 4u) {
+        bindStatus_.store(TransportBindStatus::SocketError, std::memory_order_release);
+        return TransportBindStatus::SocketError;
+    }
+
     stopLocked();
 
     ipcState_.store(IpcLifecycleState::Starting, std::memory_order_release);
 
-    const uint16_t clamped = std::clamp<uint16_t>(sessionGroupId, 1, 4);
-    sessionGroupId_.store(clamped, std::memory_order_release);
+    sessionGroupId_.store(sessionGroupId, std::memory_order_release);
     overrideSocketDir_ = overrideSocketDir;
 
     registry_.clear();
     registry_.setServerPid(serverPid_);
 
-    const TransportBindStatus st = server_.start(clamped, overrideSocketDir_);
+    const TransportBindStatus st = server_.start(sessionGroupId, overrideSocketDir_);
     bindStatus_.store(st, std::memory_order_release);
     serverStarted_.store(st == TransportBindStatus::Ok, std::memory_order_release);
 
@@ -108,14 +112,17 @@ void MasterRuntime::stopLocked() noexcept {
 }
 
 TransportBindStatus MasterRuntime::setSessionGroup(uint16_t sessionGroupId) {
+    if (sessionGroupId < 1u || sessionGroupId > 4u) {
+        return TransportBindStatus::SocketError;
+    }
+
     std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
-    const uint16_t clamped = std::clamp<uint16_t>(sessionGroupId, 1, 4);
-    if (clamped == sessionGroupId_.load(std::memory_order_acquire) &&
+    if (sessionGroupId == sessionGroupId_.load(std::memory_order_acquire) &&
         ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running &&
         serverStarted_.load(std::memory_order_acquire)) {
         return bindStatus_.load(std::memory_order_acquire);
     }
-    return startLocked(clamped, overrideSocketDir_);
+    return startLocked(sessionGroupId, overrideSocketDir_);
 }
 
 void MasterRuntime::disableAudioGateAndWaitForProducers() noexcept {
@@ -183,7 +190,7 @@ void MasterRuntime::tapAudioFloat(const float* const* channelPtrs,
     if ((audioGate_.load(std::memory_order_acquire) & kAudioEnabledBit) == 0u) {
         return;
     }
-    const uint64_t prev = audioGate_.fetch_add(1u, std::memory_order_acquire);
+    const uint64_t prev = audioGate_.fetch_add(1u, std::memory_order_acq_rel);
     AudioGateScope scope{audioGate_};
     if ((prev & kAudioEnabledBit) == 0u) {
         return;
@@ -199,7 +206,7 @@ void MasterRuntime::tapAudioDouble(const double* const* channelPtrs,
     if ((audioGate_.load(std::memory_order_acquire) & kAudioEnabledBit) == 0u) {
         return;
     }
-    const uint64_t prev = audioGate_.fetch_add(1u, std::memory_order_acquire);
+    const uint64_t prev = audioGate_.fetch_add(1u, std::memory_order_acq_rel);
     AudioGateScope scope{audioGate_};
     if ((prev & kAudioEnabledBit) == 0u) {
         return;
@@ -292,7 +299,11 @@ void MasterRuntime::stopWorker() noexcept {
     }
     workerCv_.notify_all();
     if (worker_.joinable()) {
-        worker_.join();
+        if (worker_.get_id() != std::this_thread::get_id()) {
+            worker_.join();
+        } else {
+            worker_.detach();
+        }
     }
     std::lock_guard<std::mutex> lock(workerCvMutex_);
     workerRunning_ = false;

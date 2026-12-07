@@ -354,6 +354,153 @@ int main() {
         MD_EXPECT_EQ(entry->frameCount, 0u);
     }
 
+    // 10. Work Package C (TEST C1-C12): Strict pre-mutation validation rules
+    {
+        SessionRegistry reg(999);
+        const Uuid rBase = Uuid::generateV4();
+        const Uuid pBase = Uuid::generateV4();
+        std::optional<protocol::MasterControlAckPayloadV1> ack;
+
+        // Baseline valid entry on Group 1
+        MD_EXPECT_TRUE(reg.handlePacket(1, makeRegPacket(rBase, pBase, "Baseline"), 1000, ack));
+        MD_EXPECT_TRUE(reg.handlePacket(1, makeFeaturePacket(rBase, pBase, -12.0f, -3.0f), 1100, ack));
+
+        // C1: Reject sessionGroupId == 0 (never clamped)
+        MD_EXPECT_TRUE(!reg.handlePacket(2, makeRegPacket(Uuid::generateV4(), Uuid::generateV4(), "Grp0", 0, true, true, 0), 1200, ack));
+        MD_EXPECT_TRUE(!ack.has_value());
+
+        // C2: Reject sessionGroupId == 5
+        MD_EXPECT_TRUE(!reg.handlePacket(2, makeRegPacket(Uuid::generateV4(), Uuid::generateV4(), "Grp5", 0, true, true, 5), 1200, ack));
+        MD_EXPECT_TRUE(!ack.has_value());
+
+        // C3: Accept all valid groups 1..4
+        for (uint16_t g = 1; g <= 4; ++g) {
+            const Uuid rG = Uuid::generateV4();
+            MD_EXPECT_TRUE(reg.handlePacket(static_cast<uint64_t>(10 + g),
+                                            makeRegPacket(rG, Uuid::generateV4(), "ValidGrp", 0, true, true, g),
+                                            1300,
+                                            ack));
+            MD_EXPECT_TRUE(ack.has_value());
+            const auto foundG = reg.findByRuntimeId(rG);
+            MD_EXPECT_TRUE(foundG.has_value());
+            MD_EXPECT_EQ(foundG->sessionGroupId, g);
+        }
+
+        // C4: Reject invalid sampleRate in Register (0, 7999, 384001)
+        for (uint32_t badSr : {uint32_t{0}, uint32_t{7999}, uint32_t{384001}}) {
+            auto pkt = makeRegPacket(Uuid::generateV4(), Uuid::generateV4(), "BadSR");
+            protocol::TrackRegistrationPayloadV1 msg{};
+            std::memcpy(&msg, pkt.payload.data(), sizeof(msg));
+            msg.sampleRate = badSr;
+            std::memcpy(pkt.payload.data(), &msg, sizeof(msg));
+            MD_EXPECT_TRUE(!reg.handlePacket(20, pkt, 1400, ack));
+        }
+
+        // C5: Reject invalid numChannels in Register (0, 3, 16)
+        for (uint16_t badCh : {uint16_t{0}, uint16_t{3}, uint16_t{16}}) {
+            auto pkt = makeRegPacket(Uuid::generateV4(), Uuid::generateV4(), "BadCh");
+            protocol::TrackRegistrationPayloadV1 msg{};
+            std::memcpy(&msg, pkt.payload.data(), sizeof(msg));
+            msg.numChannels = badCh;
+            std::memcpy(pkt.payload.data(), &msg, sizeof(msg));
+            MD_EXPECT_TRUE(!reg.handlePacket(21, pkt, 1400, ack));
+        }
+
+        // C6: Reject null persistentTrackUid in Register
+        MD_EXPECT_TRUE(!reg.handlePacket(22, makeRegPacket(Uuid::generateV4(), Uuid{}, "NullPersist"), 1400, ack));
+        MD_EXPECT_TRUE(!ack.has_value());
+
+        // C7: Reject unknown flags in Register, MetadataUpdate, FeatureFrame, Heartbeat, Disconnect
+        {
+            auto badReg = makeRegPacket(Uuid::generateV4(), Uuid::generateV4(), "BadFlags");
+            protocol::TrackRegistrationPayloadV1 rmsg{};
+            std::memcpy(&rmsg, badReg.payload.data(), sizeof(rmsg));
+            rmsg.flags = 0x8000u;
+            std::memcpy(badReg.payload.data(), &rmsg, sizeof(rmsg));
+            MD_EXPECT_TRUE(!reg.handlePacket(23, badReg, 1400, ack));
+
+            auto badMeta = makeMetadataPacket(rBase, pBase, "BadMetaFlag", 0xFF000000u);
+            protocol::TrackMetadataUpdatePayloadV1 mmsg{};
+            std::memcpy(&mmsg, badMeta.payload.data(), sizeof(mmsg));
+            mmsg.flags = 0x0080u;
+            std::memcpy(badMeta.payload.data(), &mmsg, sizeof(mmsg));
+            MD_EXPECT_TRUE(!reg.handlePacket(1, badMeta, 1400, ack));
+
+            auto badFeat = makeFeaturePacket(rBase, pBase, -10.0f, -2.0f);
+            protocol::TrackFeaturePayloadV1 fmsg{};
+            std::memcpy(&fmsg, badFeat.payload.data(), sizeof(fmsg));
+            fmsg.flags = 0x4000u;
+            std::memcpy(badFeat.payload.data(), &fmsg, sizeof(fmsg));
+            MD_EXPECT_TRUE(!reg.handlePacket(1, badFeat, 1400, ack));
+
+            auto badHb = makeHeartbeatPacket(protocol::MessageType::Heartbeat, rBase);
+            protocol::HeartbeatPayloadV1 hmsg{};
+            std::memcpy(&hmsg, badHb.payload.data(), sizeof(hmsg));
+            hmsg.flags = 0x1000u;
+            std::memcpy(badHb.payload.data(), &hmsg, sizeof(hmsg));
+            MD_EXPECT_TRUE(!reg.handlePacket(1, badHb, 1400, ack));
+
+            auto badDisc = makeHeartbeatPacket(protocol::MessageType::Disconnect, rBase);
+            std::memcpy(badDisc.payload.data(), &hmsg, sizeof(hmsg));
+            MD_EXPECT_TRUE(!reg.handlePacket(1, badDisc, 1400, ack));
+        }
+
+        // C8: Reject FeatureFrame with invalid sampleRate/numChannels/out-of-range dB
+        {
+            auto badFeatSr = makeFeaturePacket(rBase, pBase, -10.0f, -2.0f);
+            protocol::TrackFeaturePayloadV1 fmsg{};
+            std::memcpy(&fmsg, badFeatSr.payload.data(), sizeof(fmsg));
+            fmsg.sampleRate = 1234;
+            std::memcpy(badFeatSr.payload.data(), &fmsg, sizeof(fmsg));
+            MD_EXPECT_TRUE(!reg.handlePacket(1, badFeatSr, 1400, ack));
+
+            auto badFeatCh = makeFeaturePacket(rBase, pBase, -10.0f, -2.0f);
+            std::memcpy(&fmsg, badFeatCh.payload.data(), sizeof(fmsg));
+            fmsg.numChannels = 6;
+            std::memcpy(badFeatCh.payload.data(), &fmsg, sizeof(fmsg));
+            MD_EXPECT_TRUE(!reg.handlePacket(1, badFeatCh, 1400, ack));
+
+            MD_EXPECT_TRUE(!reg.handlePacket(1, makeFeaturePacket(rBase, pBase, -500.0f, -2.0f), 1400, ack));
+            MD_EXPECT_TRUE(!reg.handlePacket(1, makeFeaturePacket(rBase, pBase, -10.0f, 500.0f), 1400, ack));
+        }
+
+        // C9: Reject MasterControlAck sent client->server
+        {
+            md::protocol::MasterControlAckPayloadV1 srvAck{};
+            md::RawPacket ackPkt;
+            ackPkt.header.magic = md::protocol::kProtocolMagic;
+            ackPkt.header.protocolVersion = md::protocol::kProtocolVersion;
+            ackPkt.header.messageType = static_cast<uint16_t>(md::protocol::MessageType::MasterControlAck);
+            ackPkt.header.payloadBytes = sizeof(srvAck);
+            ackPkt.payload.resize(sizeof(srvAck));
+            std::memcpy(ackPkt.payload.data(), &srvAck, sizeof(srvAck));
+            MD_EXPECT_TRUE(!reg.handlePacket(1, ackPkt, 1400, ack));
+        }
+
+        // C10: Sanitize control characters in trackName (fallback when only control chars/spaces)
+        {
+            const Uuid rCtrl = Uuid::generateV4();
+            const Uuid pCtrl = Uuid::generateV4();
+            MD_EXPECT_TRUE(reg.handlePacket(30, makeRegPacket(rCtrl, pCtrl, "Kick\x01\n\tDrum\x7F"), 1500, ack));
+            const auto ctrl1 = reg.findByRuntimeId(rCtrl);
+            MD_EXPECT_TRUE(ctrl1.has_value());
+            MD_EXPECT_EQ(ctrl1->displayName, "KickDrum");
+
+            MD_EXPECT_TRUE(reg.handlePacket(30, makeMetadataPacket(rCtrl, pCtrl, "\n\r\t\x07  ", 0xFF111111u), 1600, ack));
+            const auto ctrl2 = reg.findByRuntimeId(rCtrl);
+            MD_EXPECT_TRUE(ctrl2.has_value());
+            MD_EXPECT_EQ(ctrl2->displayName, "Track " + pCtrl.toShortHex(4));
+        }
+
+        // C11 & C12: Verify invalid packets never mutated baseline track state
+        const auto baseAfter = reg.findByRuntimeId(rBase);
+        MD_EXPECT_TRUE(baseAfter.has_value());
+        MD_EXPECT_EQ(baseAfter->displayName, "Baseline");
+        MD_EXPECT_EQ(baseAfter->frameCount, 1u);
+        MD_EXPECT_EQ(baseAfter->lastSeenNs, 1100u);
+        MD_EXPECT_NEAR(baseAfter->rmsDb[0], -12.0f, 1e-4);
+    }
+
     if (md::test::gFailures == 0) {
         std::cout << "[PASS] test_session_registry\n";
         return 0;

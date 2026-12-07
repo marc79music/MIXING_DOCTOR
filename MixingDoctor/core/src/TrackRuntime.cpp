@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <iterator>
 #include <unistd.h>
 
 namespace md {
@@ -28,40 +29,26 @@ struct AudioGateScope {
     ~AudioGateScope() noexcept { gate.fetch_sub(1u, std::memory_order_release); }
 };
 
+bool isValidGroupId(uint16_t groupId) noexcept {
+    return groupId >= 1u && groupId <= 4u;
+}
+
 } // namespace
 
 TrackRuntime::TrackRuntime()
+    : TrackRuntime(std::make_unique<UdsClient>()) {}
+
+TrackRuntime::TrackRuntime(std::unique_ptr<ITelemetryClientTransport> customTransport)
     : runtimeInstanceId_(Uuid::generateV4()),
       hostPid_(static_cast<uint32_t>(::getpid())),
-      persistentTrackUid_(Uuid::generateV4()) {
+      persistentTrackUid_(Uuid::generateV4()),
+      client_(customTransport ? std::move(customTransport) : std::make_unique<UdsClient>()) {
     drainL_.assign(kDrainChunkFrames, 0.0f);
     drainR_.assign(kDrainChunkFrames, 0.0f);
     ring_.allocate(2, 32768);
     analyzer_.prepare(48000.0, 2, 2048);
 
-    client_.setReconnectBackoffMs(500);
-    client_.setCallbacks(
-        [this](const RawPacket& pkt) { handleServerPacket(pkt); },
-        [this](ClientConnectionState st) {
-            if (st == ClientConnectionState::Connected) {
-                sessionConflict_.store(false, std::memory_order_relaxed);
-                {
-                    std::lock_guard<std::mutex> lock(metaMutex_);
-                    registrationPending_ = true;
-                }
-                sendRegistration();
-            } else if (st == ClientConnectionState::Disconnected ||
-                       st == ClientConnectionState::Reconnecting) {
-                serverPid_.store(0, std::memory_order_relaxed);
-                std::lock_guard<std::mutex> lock(metaMutex_);
-                registrationPending_ = false;
-            }
-            {
-                std::lock_guard<std::mutex> lock(snapshotMutex_);
-                cachedSnapshot_.connectionState = st;
-                cachedSnapshot_.resolvedSocketPath = client_.resolvedSocketPath();
-            }
-        });
+    initClientCallbacks();
 
     std::lock_guard<std::mutex> lock(snapshotMutex_);
     cachedSnapshot_.runtimeIdHex = runtimeInstanceId_.toShortHex(8);
@@ -76,33 +63,95 @@ TrackRuntime::~TrackRuntime() {
     stop();
 }
 
+void TrackRuntime::initClientCallbacks() {
+    client_->setReconnectBackoffMs(500);
+    client_->setCallbacks(
+        [this](const RawPacket& pkt) { handleServerPacket(pkt); },
+        [this](ClientConnectionState st) {
+            if (st == ClientConnectionState::Connected) {
+                sessionConflict_.store(false, std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> lock(metaMutex_);
+                    connectionEstablished_ = true;
+                    sentRegGeneration_ = 0;
+                    lastDispatchedRegGeneration_ = 0;
+                    ackedRegGeneration_ = 0;
+                    inFlightRegGenerations_.clear();
+                    desiredRegGeneration_ = metadataGeneration_;
+                }
+            } else if (st == ClientConnectionState::Disconnected ||
+                       st == ClientConnectionState::Reconnecting) {
+                serverPid_.store(0, std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> lock(metaMutex_);
+                    connectionEstablished_ = false;
+                    sentRegGeneration_ = 0;
+                    lastDispatchedRegGeneration_ = 0;
+                    ackedRegGeneration_ = 0;
+                    inFlightRegGenerations_.clear();
+                    if (ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running) {
+                        desiredRegGeneration_ = metadataGeneration_;
+                    }
+                }
+            }
+
+            const std::string sockPathCopy = client_->resolvedSocketPath();
+            {
+                std::lock_guard<std::mutex> lock(snapshotMutex_);
+                cachedSnapshot_.connectionState = st;
+                cachedSnapshot_.resolvedSocketPath = sockPathCopy;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(workerLifecycleMutex_);
+                workerCv_.notify_all();
+            }
+        });
+}
+
 void TrackRuntime::start(uint16_t sessionGroupId, const std::string& overrideSocketDir) {
+    if (!isValidGroupId(sessionGroupId)) {
+        return;
+    }
     std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
     startLocked(sessionGroupId, overrideSocketDir);
 }
 
 void TrackRuntime::startLocked(uint16_t sessionGroupId, const std::string& overrideSocketDir) {
+    if (!isValidGroupId(sessionGroupId)) {
+        return;
+    }
+
     stopLocked();
 
     ipcState_.store(IpcLifecycleState::Starting, std::memory_order_release);
-
-    const uint16_t clampedGroup = std::clamp<uint16_t>(sessionGroupId, 1, 4);
-    sessionGroupId_.store(clampedGroup, std::memory_order_release);
+    sessionGroupId_.store(sessionGroupId, std::memory_order_release);
 
     std::string dirCopy;
     {
         std::lock_guard<std::mutex> lock(metaMutex_);
         overrideSocketDir_ = overrideSocketDir;
         dirCopy = overrideSocketDir_;
+        connectionEstablished_ = false;
+        desiredRegGeneration_ = metadataGeneration_;
+        lastDispatchedRegGeneration_ = 0;
+        sentRegGeneration_ = 0;
+        ackedRegGeneration_ = 0;
+        inFlightRegGenerations_.clear();
     }
 
-    client_.start(clampedGroup, dirCopy);
+    client_->start(sessionGroupId, dirCopy);
     startWorker();
     ipcState_.store(IpcLifecycleState::Running, std::memory_order_release);
 
+    {
+        std::lock_guard<std::mutex> lock(workerLifecycleMutex_);
+        workerCv_.notify_all();
+    }
+
     std::lock_guard<std::mutex> lock(snapshotMutex_);
-    cachedSnapshot_.sessionGroupId = clampedGroup;
-    cachedSnapshot_.resolvedSocketPath = client_.resolvedSocketPath();
+    cachedSnapshot_.sessionGroupId = sessionGroupId;
+    cachedSnapshot_.resolvedSocketPath = client_->resolvedSocketPath();
 }
 
 void TrackRuntime::stop() noexcept {
@@ -119,22 +168,30 @@ void TrackRuntime::stopLocked() noexcept {
     ipcState_.store(IpcLifecycleState::Stopping, std::memory_order_release);
     stopWorker();
 
-    if (client_.connectionState() == ClientConnectionState::Connected) {
-        protocol::HeartbeatPayloadV1 disc{};
-        runtimeInstanceId_.copyTo(disc.runtimeInstanceId);
-        disc.steadyTimestampNs = steadyNowNs();
-        if (client_.sendPacket(protocol::MessageType::Disconnect, &disc, sizeof(disc))) {
-            (void)client_.waitUntilTxDrained(25);
+    {
+        std::lock_guard<std::mutex> txCtrlLock(txControlMutex_);
+        if (client_->connectionState() == ClientConnectionState::Connected) {
+            protocol::HeartbeatPayloadV1 disc{};
+            runtimeInstanceId_.copyTo(disc.runtimeInstanceId);
+            disc.steadyTimestampNs = steadyNowNs();
+            if (client_->sendPacket(protocol::MessageType::Disconnect, &disc, sizeof(disc))) {
+                (void)client_->waitUntilTxDrained(50);
+            }
         }
     }
 
-    client_.stop();
+    client_->stop();
     serverPid_.store(0, std::memory_order_relaxed);
     masterTrackCount_.store(0, std::memory_order_relaxed);
     sessionConflict_.store(false, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(metaMutex_);
-        registrationPending_ = false;
+        connectionEstablished_ = false;
+        desiredRegGeneration_ = 0;
+        lastDispatchedRegGeneration_ = 0;
+        sentRegGeneration_ = 0;
+        ackedRegGeneration_ = 0;
+        inFlightRegGenerations_.clear();
     }
     ipcState_.store(IpcLifecycleState::Stopped, std::memory_order_release);
 }
@@ -176,13 +233,12 @@ void TrackRuntime::prepare(double sampleRate, std::size_t numChannels, std::size
     audioGate_.fetch_or(kAudioEnabledBit, std::memory_order_release);
 
     if (ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running) {
-        if (client_.connectionState() == ClientConnectionState::Connected) {
-            {
-                std::lock_guard<std::mutex> lock(metaMutex_);
-                registrationPending_ = true;
-            }
-            sendRegistration();
+        {
+            std::lock_guard<std::mutex> lock(metaMutex_);
+            ++metadataGeneration_;
+            desiredRegGeneration_ = metadataGeneration_;
         }
+        std::lock_guard<std::mutex> lock(workerLifecycleMutex_);
         workerCv_.notify_all();
     }
 }
@@ -210,9 +266,12 @@ void TrackRuntime::releaseLocked() noexcept {
 }
 
 void TrackRuntime::setSessionGroup(uint16_t sessionGroupId) {
+    if (!isValidGroupId(sessionGroupId)) {
+        return;
+    }
+
     std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
-    const uint16_t clamped = std::clamp<uint16_t>(sessionGroupId, 1, 4);
-    if (clamped == sessionGroupId_.load(std::memory_order_acquire)) {
+    if (sessionGroupId == sessionGroupId_.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -222,22 +281,43 @@ void TrackRuntime::setSessionGroup(uint16_t sessionGroupId) {
         dirCopy = overrideSocketDir_;
     }
 
-    sessionGroupId_.store(clamped, std::memory_order_release);
-    if (ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running) {
-        client_.stop();
+    const bool running = (ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running);
+    if (running) {
+        stopWorker();
+        {
+            std::lock_guard<std::mutex> txCtrlLock(txControlMutex_);
+            if (client_->connectionState() == ClientConnectionState::Connected) {
+                protocol::HeartbeatPayloadV1 disc{};
+                runtimeInstanceId_.copyTo(disc.runtimeInstanceId);
+                disc.steadyTimestampNs = steadyNowNs();
+                if (client_->sendPacket(protocol::MessageType::Disconnect, &disc, sizeof(disc))) {
+                    (void)client_->waitUntilTxDrained(25);
+                }
+            }
+        }
+        client_->stop();
         serverPid_.store(0, std::memory_order_relaxed);
         masterTrackCount_.store(0, std::memory_order_relaxed);
         sessionConflict_.store(false, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(metaMutex_);
-            registrationPending_ = false;
+            connectionEstablished_ = false;
+            desiredRegGeneration_ = metadataGeneration_;
+            lastDispatchedRegGeneration_ = 0;
+            sentRegGeneration_ = 0;
+            ackedRegGeneration_ = 0;
+            inFlightRegGenerations_.clear();
         }
-        client_.start(clamped, dirCopy);
+        sessionGroupId_.store(sessionGroupId, std::memory_order_release);
+        client_->start(sessionGroupId, dirCopy);
+        startWorker();
+    } else {
+        sessionGroupId_.store(sessionGroupId, std::memory_order_release);
     }
 
     std::lock_guard<std::mutex> lock(snapshotMutex_);
-    cachedSnapshot_.sessionGroupId = clamped;
-    cachedSnapshot_.resolvedSocketPath = client_.resolvedSocketPath();
+    cachedSnapshot_.sessionGroupId = sessionGroupId;
+    cachedSnapshot_.resolvedSocketPath = client_->resolvedSocketPath();
 }
 
 void TrackRuntime::setTrackMetadata(const std::string& name,
@@ -258,7 +338,7 @@ void TrackRuntime::setTrackMetadata(const std::string& name,
         colourArgb_ = nextColour;
         hasHostColour_ = hasColour;
         ++metadataGeneration_;
-        metadataDirty_ = true;
+        dirtyMetaGeneration_ = metadataGeneration_;
         effectiveName = (hasHostName_ && !trackName_.empty())
                             ? trackName_
                             : ("Track " + persistentTrackUid_.toShortHex(8));
@@ -270,9 +350,9 @@ void TrackRuntime::setTrackMetadata(const std::string& name,
         cachedSnapshot_.colourArgb = hasColour ? colourArgb : 0xFF5A6578u;
     }
 
-    if (ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running &&
-        client_.connectionState() == ClientConnectionState::Connected) {
-        sendMetadataUpdate();
+    {
+        std::lock_guard<std::mutex> lock(workerLifecycleMutex_);
+        workerCv_.notify_all();
     }
 }
 
@@ -289,7 +369,8 @@ void TrackRuntime::setPersistentTrackUid(const Uuid& uid) {
         }
         persistentTrackUid_ = uid;
         ++metadataGeneration_;
-        metadataDirty_ = true;
+        desiredRegGeneration_ = metadataGeneration_;
+        dirtyMetaGeneration_ = metadataGeneration_;
         effectiveName = (hasHostName_ && !trackName_.empty())
                             ? trackName_
                             : ("Track " + persistentTrackUid_.toShortHex(8));
@@ -302,13 +383,9 @@ void TrackRuntime::setPersistentTrackUid(const Uuid& uid) {
         cachedSnapshot_.displayName = effectiveName;
     }
 
-    if (ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Running &&
-        client_.connectionState() == ClientConnectionState::Connected) {
-        {
-            std::lock_guard<std::mutex> lock(metaMutex_);
-            registrationPending_ = true;
-        }
-        sendRegistration();
+    {
+        std::lock_guard<std::mutex> lock(workerLifecycleMutex_);
+        workerCv_.notify_all();
     }
 }
 
@@ -335,7 +412,40 @@ AudioLifecycleState TrackRuntime::audioState() const noexcept {
 
 bool TrackRuntime::hasPendingMetadata() const {
     std::lock_guard<std::mutex> lock(metaMutex_);
-    return metadataDirty_ || registrationPending_;
+    return (dirtyMetaGeneration_ > sentMetaGeneration_) ||
+           (desiredRegGeneration_ > sentRegGeneration_);
+}
+
+bool TrackRuntime::hasPendingRegistration() const {
+    std::lock_guard<std::mutex> lock(metaMutex_);
+    return desiredRegGeneration_ > sentRegGeneration_;
+}
+
+bool TrackRuntime::isRegistrationComplete() const {
+    std::lock_guard<std::mutex> lock(metaMutex_);
+    return connectionEstablished_ && desiredRegGeneration_ > 0u &&
+           sentRegGeneration_ >= desiredRegGeneration_ &&
+           ackedRegGeneration_ >= desiredRegGeneration_;
+}
+
+uint64_t TrackRuntime::metadataGeneration() const {
+    std::lock_guard<std::mutex> lock(metaMutex_);
+    return metadataGeneration_;
+}
+
+uint64_t TrackRuntime::desiredRegistrationGeneration() const {
+    std::lock_guard<std::mutex> lock(metaMutex_);
+    return desiredRegGeneration_;
+}
+
+uint64_t TrackRuntime::sentRegistrationGeneration() const {
+    std::lock_guard<std::mutex> lock(metaMutex_);
+    return sentRegGeneration_;
+}
+
+uint64_t TrackRuntime::ackedRegistrationGeneration() const {
+    std::lock_guard<std::mutex> lock(metaMutex_);
+    return ackedRegGeneration_;
 }
 
 bool TrackRuntime::consumeUidReassignedFlag() noexcept {
@@ -343,13 +453,17 @@ bool TrackRuntime::consumeUidReassignedFlag() noexcept {
 }
 
 TrackUiSnapshot TrackRuntime::snapshot() const {
+    const ClientConnectionState connState = client_->connectionState();
+    const std::string sockPath = client_->resolvedSocketPath();
+    const uint64_t droppedTx = client_->droppedTxPackets();
+
     std::lock_guard<std::mutex> lock(snapshotMutex_);
     TrackUiSnapshot copy = cachedSnapshot_;
-    copy.connectionState = client_.connectionState();
-    copy.resolvedSocketPath = client_.resolvedSocketPath();
+    copy.connectionState = connState;
+    copy.resolvedSocketPath = sockPath;
     copy.droppedAudioSamples = ring_.droppedSamples();
     copy.txFeatureFrames = txFeatureFrames_.load(std::memory_order_relaxed);
-    copy.droppedTxPackets = client_.droppedTxPackets();
+    copy.droppedTxPackets = droppedTx;
     copy.uidReassignedCount = uidReassignedCount_.load(std::memory_order_relaxed);
     copy.serverPid = serverPid_.load(std::memory_order_relaxed);
     copy.masterConnectedTrackCount = masterTrackCount_.load(std::memory_order_relaxed);
@@ -368,7 +482,7 @@ void TrackRuntime::tapAudioFloat(const float* const* channelPtrs,
         return;
     }
 
-    const uint64_t prev = audioGate_.fetch_add(1u, std::memory_order_acquire);
+    const uint64_t prev = audioGate_.fetch_add(1u, std::memory_order_acq_rel);
     AudioGateScope scope{audioGate_};
     if ((prev & kAudioEnabledBit) == 0u) {
         return;
@@ -387,7 +501,7 @@ void TrackRuntime::tapAudioDouble(const double* const* channelPtrs,
         return;
     }
 
-    const uint64_t prev = audioGate_.fetch_add(1u, std::memory_order_acquire);
+    const uint64_t prev = audioGate_.fetch_add(1u, std::memory_order_acq_rel);
     AudioGateScope scope{audioGate_};
     if ((prev & kAudioEnabledBit) == 0u) {
         return;
@@ -455,10 +569,22 @@ void TrackRuntime::stopWorker() noexcept {
     }
     workerCv_.notify_all();
     if (worker_.joinable()) {
-        worker_.join();
+        if (worker_.get_id() != std::this_thread::get_id()) {
+            worker_.join();
+        } else {
+            worker_.detach();
+        }
     }
     std::lock_guard<std::mutex> lock(workerLifecycleMutex_);
     workerRunning_ = false;
+}
+
+bool TrackRuntime::hasPendingControlWorkLocked() const noexcept {
+    if (!connectionEstablished_) {
+        return false;
+    }
+    return (desiredRegGeneration_ > sentRegGeneration_) ||
+           (dirtyMetaGeneration_ > sentMetaGeneration_);
 }
 
 void TrackRuntime::workerLoop() {
@@ -470,34 +596,63 @@ void TrackRuntime::workerLoop() {
         {
             std::unique_lock<std::mutex> lock(workerLifecycleMutex_);
             workerCv_.wait_for(lock, std::chrono::milliseconds(kWorkerTickMs), [this] {
-                return workerStop_;
+                if (workerStop_) {
+                    return true;
+                }
+                std::lock_guard<std::mutex> metaLock(metaMutex_);
+                return hasPendingControlWorkLocked();
             });
             if (workerStop_) {
                 break;
             }
         }
 
-        if (client_.connectionState() == ClientConnectionState::Connected) {
-            bool needReg = false;
-            bool needMeta = false;
-            {
-                std::lock_guard<std::mutex> lock(metaMutex_);
-                needReg = registrationPending_;
-                needMeta = metadataDirty_;
-            }
-            if (needReg) {
-                sendRegistration();
-            } else if (needMeta) {
-                sendMetadataUpdate();
+        // Phase 0.3.2 strict ordering: flush any pending Register BEFORE MetadataUpdate/FeatureFrame/Heartbeat.
+        {
+            std::lock_guard<std::mutex> txCtrlLock(txControlMutex_);
+            while (!workerStop_) {
+                bool needReg = false;
+                bool needMeta = false;
+                {
+                    std::lock_guard<std::mutex> metaLock(metaMutex_);
+                    if (connectionEstablished_ && client_->connectionState() == ClientConnectionState::Connected) {
+                        needReg = (desiredRegGeneration_ > sentRegGeneration_);
+                        needMeta = !needReg && (dirtyMetaGeneration_ > sentMetaGeneration_);
+                    }
+                }
+                if (needReg) {
+                    if (!sendRegistration()) {
+                        break;
+                    }
+                    continue;
+                }
+                if (needMeta) {
+                    if (!sendMetadataUpdate()) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
             }
         }
 
         if (audioState_.load(std::memory_order_acquire) != AudioLifecycleState::Prepared) {
             const auto now = std::chrono::steady_clock::now();
-            if (client_.connectionState() == ClientConnectionState::Connected &&
-                (now - lastHeartbeatAt >= kHeartbeatInterval)) {
-                lastHeartbeatAt = now;
-                sendHeartbeat(steadyNowNs());
+            if (now - lastHeartbeatAt >= kHeartbeatInterval) {
+                bool canHeartbeat = false;
+                {
+                    std::lock_guard<std::mutex> metaLock(metaMutex_);
+                    canHeartbeat = connectionEstablished_ &&
+                                   client_->connectionState() == ClientConnectionState::Connected &&
+                                   (desiredRegGeneration_ <= sentRegGeneration_) &&
+                                   (dirtyMetaGeneration_ <= sentMetaGeneration_) &&
+                                   inFlightRegGenerations_.empty();
+                }
+                if (canHeartbeat) {
+                    lastHeartbeatAt = now;
+                    std::lock_guard<std::mutex> txCtrlLock(txControlMutex_);
+                    sendHeartbeat(steadyNowNs());
+                }
             }
             continue;
         }
@@ -549,65 +704,56 @@ void TrackRuntime::workerLoop() {
 
             updateSnapshotFromResult(res, ph);
 
-            if (client_.connectionState() == ClientConnectionState::Connected) {
-                bool regPending = false;
-                bool metaDirty = false;
-                Uuid pUid;
-                {
-                    std::lock_guard<std::mutex> lock(metaMutex_);
-                    pUid = persistentTrackUid_;
-                    regPending = registrationPending_;
-                    metaDirty = metadataDirty_;
-                }
-                if (regPending) {
-                    sendRegistration();
-                } else if (metaDirty) {
-                    sendMetadataUpdate();
-                }
-
-                protocol::TrackFeaturePayloadV1 frame{};
-                runtimeInstanceId_.copyTo(frame.runtimeInstanceId);
-                pUid.copyTo(frame.persistentTrackUid);
-                frame.steadyTimestampNs = steadyNowNs();
-                frame.dawTimeSec = ph.dawTimeSec;
-                frame.droppedAudioSamples = droppedSamplesSnapshot;
-                frame.rmsDb[0] = res.rmsDb[0];
-                frame.rmsDb[1] = (localChannels > 1) ? res.rmsDb[1] : res.rmsDb[0];
-                frame.peakDb[0] = res.peakDb[0];
-                frame.peakDb[1] = (localChannels > 1) ? res.peakDb[1] : res.peakDb[0];
-                for (std::size_t b = 0; b < protocol::kNumBasicBands; ++b) {
-                    frame.bandEnergyDb[b] = res.bandEnergyDb[b];
-                }
-                frame.sampleRate = static_cast<uint32_t>(localSampleRate + 0.5);
-                frame.numChannels = static_cast<uint16_t>(localChannels);
-                frame.flags = (ph.isPlaying ? protocol::FeatureFlags::kIsPlaying : 0u) |
-                              (ph.dawTimeValid ? protocol::FeatureFlags::kDawTimeValid : 0u) |
-                              (isBypassed_.load(std::memory_order_relaxed)
-                                   ? protocol::FeatureFlags::kIsBypassed
-                                   : 0u) |
-                              (res.isSilent ? protocol::FeatureFlags::kIsSilent : 0u);
-
-                if (client_.sendPacket(protocol::MessageType::FeatureFrame, &frame, sizeof(frame))) {
-                    txFeatureFrames_.fetch_add(1u, std::memory_order_relaxed);
-                    lastHeartbeatAt = now;
-                }
+            std::lock_guard<std::mutex> txCtrlLock(txControlMutex_);
+            if (sendFeatureFrame(res, ph, droppedSamplesSnapshot, localChannels, localSampleRate)) {
+                lastHeartbeatAt = now;
             }
-        } else if (drainedTotal == 0 &&
-                   client_.connectionState() == ClientConnectionState::Connected &&
-                   (now - lastHeartbeatAt >= kHeartbeatInterval)) {
-            lastHeartbeatAt = now;
-            sendHeartbeat(steadyNowNs());
+        } else if (drainedTotal == 0 && (now - lastHeartbeatAt >= kHeartbeatInterval)) {
+            bool canHeartbeat = false;
+            {
+                std::lock_guard<std::mutex> metaLock(metaMutex_);
+                canHeartbeat = connectionEstablished_ &&
+                               client_->connectionState() == ClientConnectionState::Connected &&
+                               (desiredRegGeneration_ <= sentRegGeneration_) &&
+                               (dirtyMetaGeneration_ <= sentMetaGeneration_) &&
+                               inFlightRegGenerations_.empty();
+            }
+            if (canHeartbeat) {
+                lastHeartbeatAt = now;
+                std::lock_guard<std::mutex> txCtrlLock(txControlMutex_);
+                sendHeartbeat(steadyNowNs());
+            }
         }
     }
 }
 
-void TrackRuntime::sendRegistration() {
+bool TrackRuntime::sendRegistration() {
+    if (client_->connectionState() != ClientConnectionState::Connected) {
+        return false;
+    }
+
+    double localRate = 48000.0;
+    std::size_t localChannels = 2;
+    {
+        std::lock_guard<std::mutex> dspLock(dspMutex_);
+        localRate = sampleRate_;
+        localChannels = numChannels_;
+    }
+
     protocol::TrackRegistrationPayloadV1 reg{};
     runtimeInstanceId_.copyTo(reg.runtimeInstanceId);
+    reg.sampleRate = static_cast<uint32_t>(localRate + 0.5);
+    reg.numChannels = static_cast<uint16_t>(localChannels);
+    reg.hostPid = hostPid_;
+    reg.sessionGroupId = sessionGroupId_.load(std::memory_order_acquire);
+    reg.manualRole = manualRole_.load(std::memory_order_acquire);
 
     uint64_t snapGen = 0;
     {
         std::lock_guard<std::mutex> lock(metaMutex_);
+        if (!connectionEstablished_ || desiredRegGeneration_ == 0u) {
+            return false;
+        }
         persistentTrackUid_.copyTo(reg.persistentTrackUid);
         if (!trackName_.empty()) {
             std::strncpy(reg.trackName, trackName_.c_str(), sizeof(reg.trackName) - 1);
@@ -616,37 +762,45 @@ void TrackRuntime::sendRegistration() {
         reg.flags = static_cast<uint16_t>(
             (hasHostName_ && !trackName_.empty() ? protocol::RegistrationFlags::kHasName : 0u) |
             (hasHostColour_ ? protocol::RegistrationFlags::kHasColour : 0u));
-        snapGen = metadataGeneration_;
+        snapGen = std::max(desiredRegGeneration_, metadataGeneration_);
+        lastDispatchedRegGeneration_ = std::max(lastDispatchedRegGeneration_, snapGen);
+        inFlightRegGenerations_.push_back(snapGen);
     }
 
-    {
-        std::lock_guard<std::mutex> dspLock(dspMutex_);
-        reg.sampleRate = static_cast<uint32_t>(sampleRate_ + 0.5);
-        reg.numChannels = static_cast<uint16_t>(numChannels_);
-    }
-    reg.hostPid = hostPid_;
-    reg.sessionGroupId = sessionGroupId_.load(std::memory_order_acquire);
-    reg.manualRole = manualRole_.load(std::memory_order_acquire);
+    const bool accepted = client_->sendPacket(protocol::MessageType::Register, &reg, sizeof(reg));
 
-    const bool accepted = client_.sendPacket(protocol::MessageType::Register, &reg, sizeof(reg));
     std::lock_guard<std::mutex> lock(metaMutex_);
     if (accepted) {
-        registrationPending_ = false;
-        if (metadataGeneration_ == snapGen) {
-            metadataDirty_ = false;
-        }
-    } else {
-        registrationPending_ = true;
+        sentRegGeneration_ = std::max(sentRegGeneration_, snapGen);
+        sentMetaGeneration_ = std::max(sentMetaGeneration_, snapGen);
+        return true;
     }
+
+    for (auto it = inFlightRegGenerations_.rbegin(); it != inFlightRegGenerations_.rend(); ++it) {
+        if (*it == snapGen) {
+            inFlightRegGenerations_.erase(std::next(it).base());
+            break;
+        }
+    }
+    lastDispatchedRegGeneration_ = sentRegGeneration_;
+    return false;
 }
 
-void TrackRuntime::sendMetadataUpdate() {
+bool TrackRuntime::sendMetadataUpdate() {
+    if (client_->connectionState() != ClientConnectionState::Connected) {
+        return false;
+    }
+
     protocol::TrackMetadataUpdatePayloadV1 upd{};
     runtimeInstanceId_.copyTo(upd.runtimeInstanceId);
+    upd.manualRole = manualRole_.load(std::memory_order_acquire);
 
     uint64_t snapGen = 0;
     {
         std::lock_guard<std::mutex> lock(metaMutex_);
+        if (!connectionEstablished_ || (desiredRegGeneration_ > sentRegGeneration_)) {
+            return false;
+        }
         persistentTrackUid_.copyTo(upd.persistentTrackUid);
         if (!trackName_.empty()) {
             std::strncpy(upd.trackName, trackName_.c_str(), sizeof(upd.trackName) - 1);
@@ -657,24 +811,110 @@ void TrackRuntime::sendMetadataUpdate() {
             (hasHostColour_ ? protocol::RegistrationFlags::kHasColour : 0u));
         snapGen = metadataGeneration_;
     }
-    upd.manualRole = manualRole_.load(std::memory_order_acquire);
 
     const bool accepted =
-        client_.sendPacket(protocol::MessageType::MetadataUpdate, &upd, sizeof(upd));
+        client_->sendPacket(protocol::MessageType::MetadataUpdate, &upd, sizeof(upd));
     if (accepted) {
         std::lock_guard<std::mutex> lock(metaMutex_);
-        if (metadataGeneration_ == snapGen) {
-            metadataDirty_ = false;
-        }
+        sentMetaGeneration_ = std::max(sentMetaGeneration_, snapGen);
     }
+    return accepted;
+}
+
+bool TrackRuntime::sendFeatureFrame(const AnalysisResult& res,
+                                    const PlayheadSnapshot& ph,
+                                    uint64_t droppedSamplesSnapshot,
+                                    std::size_t localChannels,
+                                    double localSampleRate) {
+    if (client_->connectionState() != ClientConnectionState::Connected) {
+        return false;
+    }
+
+    // Ensure any pending Register / MetadataUpdate goes out before FeatureFrame
+    for (;;) {
+        bool needReg = false;
+        bool needMeta = false;
+        {
+            std::lock_guard<std::mutex> lock(metaMutex_);
+            if (!connectionEstablished_) {
+                return false;
+            }
+            needReg = (desiredRegGeneration_ > sentRegGeneration_);
+            needMeta = !needReg && (dirtyMetaGeneration_ > sentMetaGeneration_);
+        }
+        if (needReg) {
+            if (!sendRegistration()) {
+                return false;
+            }
+            continue;
+        }
+        if (needMeta) {
+            if (!sendMetadataUpdate()) {
+                return false;
+            }
+            continue;
+        }
+        break;
+    }
+
+    Uuid pUid;
+    {
+        std::lock_guard<std::mutex> lock(metaMutex_);
+        if (!connectionEstablished_ ||
+            (desiredRegGeneration_ > sentRegGeneration_) ||
+            (dirtyMetaGeneration_ > sentMetaGeneration_)) {
+            return false;
+        }
+        pUid = persistentTrackUid_;
+    }
+
+    protocol::TrackFeaturePayloadV1 frame{};
+    runtimeInstanceId_.copyTo(frame.runtimeInstanceId);
+    pUid.copyTo(frame.persistentTrackUid);
+    frame.steadyTimestampNs = steadyNowNs();
+    frame.dawTimeSec = ph.dawTimeSec;
+    frame.droppedAudioSamples = droppedSamplesSnapshot;
+    frame.rmsDb[0] = res.rmsDb[0];
+    frame.rmsDb[1] = (localChannels > 1) ? res.rmsDb[1] : res.rmsDb[0];
+    frame.peakDb[0] = res.peakDb[0];
+    frame.peakDb[1] = (localChannels > 1) ? res.peakDb[1] : res.peakDb[0];
+    for (std::size_t b = 0; b < protocol::kNumBasicBands; ++b) {
+        frame.bandEnergyDb[b] = res.bandEnergyDb[b];
+    }
+    frame.sampleRate = static_cast<uint32_t>(localSampleRate + 0.5);
+    frame.numChannels = static_cast<uint16_t>(localChannels);
+    frame.flags = static_cast<uint16_t>(
+        (ph.isPlaying ? protocol::FeatureFlags::kIsPlaying : 0u) |
+        (ph.dawTimeValid ? protocol::FeatureFlags::kDawTimeValid : 0u) |
+        (isBypassed_.load(std::memory_order_relaxed) ? protocol::FeatureFlags::kIsBypassed : 0u) |
+        (res.isSilent ? protocol::FeatureFlags::kIsSilent : 0u));
+
+    if (client_->sendPacket(protocol::MessageType::FeatureFrame, &frame, sizeof(frame))) {
+        txFeatureFrames_.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
 }
 
 void TrackRuntime::sendHeartbeat(uint64_t nowNs) {
+    {
+        std::lock_guard<std::mutex> lock(metaMutex_);
+        if (!connectionEstablished_ ||
+            (desiredRegGeneration_ > sentRegGeneration_) ||
+            (dirtyMetaGeneration_ > sentMetaGeneration_) ||
+            !inFlightRegGenerations_.empty()) {
+            return;
+        }
+    }
+    if (client_->connectionState() != ClientConnectionState::Connected) {
+        return;
+    }
+
     protocol::HeartbeatPayloadV1 hb{};
     runtimeInstanceId_.copyTo(hb.runtimeInstanceId);
     hb.steadyTimestampNs = nowNs;
     hb.flags = isBypassed_.load(std::memory_order_relaxed) ? protocol::FeatureFlags::kIsBypassed : 0u;
-    (void)client_.sendPacket(protocol::MessageType::Heartbeat, &hb, sizeof(hb));
+    (void)client_->sendPacket(protocol::MessageType::Heartbeat, &hb, sizeof(hb));
 }
 
 void TrackRuntime::handleServerPacket(const RawPacket& pkt) {
@@ -686,32 +926,83 @@ void TrackRuntime::handleServerPacket(const RawPacket& pkt) {
     protocol::MasterControlAckPayloadV1 ack{};
     std::memcpy(&ack, pkt.payload.data(), sizeof(ack));
 
+    const Uuid targetId = Uuid::fromBytes(ack.targetRuntimeInstanceId);
+    if (targetId != runtimeInstanceId_) {
+        return;
+    }
+
     serverPid_.store(ack.serverPid, std::memory_order_relaxed);
     masterTrackCount_.store(ack.connectedTrackCount, std::memory_order_relaxed);
     sessionConflict_.store((ack.directiveFlags & protocol::DirectiveFlags::kSessionConflict) != 0u,
                            std::memory_order_relaxed);
 
-    if ((ack.directiveFlags & protocol::DirectiveFlags::kReassignPersistentUid) != 0u) {
-        const Uuid newUid = Uuid::fromBytes(ack.assignedPersistentUid);
-        if (!newUid.isNull()) {
-            std::string effectiveName;
-            {
-                std::lock_guard<std::mutex> lock(metaMutex_);
-                persistentTrackUid_ = newUid;
-                ++metadataGeneration_;
-                metadataDirty_ = false;
-                effectiveName = (hasHostName_ && !trackName_.empty())
-                                    ? trackName_
-                                    : ("Track " + newUid.toShortHex(8));
-            }
-            uidReassignedCount_.fetch_add(1u, std::memory_order_relaxed);
-            uidReassignedNotifyHost_.store(true, std::memory_order_release);
+    const Uuid ackUid = Uuid::fromBytes(ack.assignedPersistentUid);
+    const bool isReassign =
+        (ack.directiveFlags & protocol::DirectiveFlags::kReassignPersistentUid) != 0u;
 
-            std::lock_guard<std::mutex> lock(snapshotMutex_);
-            cachedSnapshot_.persistentUidHex = newUid.toShortHex(8);
-            cachedSnapshot_.persistentUidFull = newUid.toString();
-            cachedSnapshot_.displayName = effectiveName;
+    bool appliedReassign = false;
+    std::string effectiveName;
+    {
+        std::lock_guard<std::mutex> lock(metaMutex_);
+        if (!connectionEstablished_ ||
+            ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Stopped ||
+            ipcState_.load(std::memory_order_acquire) == IpcLifecycleState::Stopping) {
+            return;
         }
+
+        if (isReassign) {
+            if (inFlightRegGenerations_.empty()) {
+                return;
+            }
+            const uint64_t ackGen = inFlightRegGenerations_.front();
+            inFlightRegGenerations_.pop_front();
+
+            // Reject stale reassignment ACK if a newer local UID/registration supersedes it
+            if (desiredRegGeneration_ > lastDispatchedRegGeneration_ ||
+                ackGen < desiredRegGeneration_ ||
+                ackUid.isNull()) {
+                return;
+            }
+
+            persistentTrackUid_ = ackUid;
+            ++metadataGeneration_;
+            desiredRegGeneration_ = metadataGeneration_;
+            lastDispatchedRegGeneration_ = metadataGeneration_;
+            sentRegGeneration_ = metadataGeneration_;
+            ackedRegGeneration_ = metadataGeneration_;
+            if (dirtyMetaGeneration_ <= ackGen) {
+                sentMetaGeneration_ = std::max(sentMetaGeneration_, metadataGeneration_);
+            }
+            inFlightRegGenerations_.clear();
+            appliedReassign = true;
+            effectiveName = (hasHostName_ && !trackName_.empty())
+                                ? trackName_
+                                : ("Track " + ackUid.toShortHex(8));
+        } else {
+            if (!inFlightRegGenerations_.empty()) {
+                const uint64_t ackGen = inFlightRegGenerations_.front();
+                inFlightRegGenerations_.pop_front();
+                if (ackGen == desiredRegGeneration_ &&
+                    desiredRegGeneration_ <= lastDispatchedRegGeneration_ &&
+                    ackUid == persistentTrackUid_) {
+                    ackedRegGeneration_ = std::max(ackedRegGeneration_, ackGen);
+                }
+            } else if (desiredRegGeneration_ > 0u &&
+                       desiredRegGeneration_ <= sentRegGeneration_ &&
+                       ackUid == persistentTrackUid_) {
+                ackedRegGeneration_ = std::max(ackedRegGeneration_, desiredRegGeneration_);
+            }
+        }
+    }
+
+    if (appliedReassign) {
+        uidReassignedCount_.fetch_add(1u, std::memory_order_relaxed);
+        uidReassignedNotifyHost_.store(true, std::memory_order_release);
+
+        std::lock_guard<std::mutex> lock(snapshotMutex_);
+        cachedSnapshot_.persistentUidHex = ackUid.toShortHex(8);
+        cachedSnapshot_.persistentUidFull = ackUid.toString();
+        cachedSnapshot_.displayName = effectiveName;
     }
 }
 

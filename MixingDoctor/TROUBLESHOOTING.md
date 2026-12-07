@@ -1,4 +1,4 @@
-# MIXING DOCTOR — Troubleshooting Guide (Phase 0 Step 0.3)
+# MIXING DOCTOR — Troubleshooting Guide (Phase 0 Step 0.3.2)
 
 ## 1. Logic Pro Does Not Show `MIXING DOCTOR TRACK` or `MASTER`
 1. Verify bundles exist and contain valid Mach-O binaries:
@@ -39,7 +39,7 @@ codesign --force --deep --sign - "${HOME}/Library/Audio/Plug-Ins/Components/MIXI
 
 ## 5. TRACK Remains `RECONNECTING`
 - Confirm `MIXING DOCTOR MASTER` is inserted and displays `IPC SERVER LISTENING`.
-- Confirm both TRACK and MASTER use the **exact same Group (`1..4`)**.
+- Confirm both TRACK and MASTER use the **exact same valid Group (`1..4`)** (Phase 0.3.2 strictly rejects out-of-range group IDs with `SocketError` instead of silently clamping).
 - Check active Unix sockets:
   ```bash
   lsof -U | grep -E "md_|MixingDoctor|g[1-4]\.sock"

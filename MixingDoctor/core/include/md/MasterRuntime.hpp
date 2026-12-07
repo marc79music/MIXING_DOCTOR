@@ -41,14 +41,16 @@ struct MasterUiSnapshot {
  * Hosts UdsServer + SessionRegistry and optionally meters the Stereo Out bus
  * without ever modifying or delaying the audio signal.
  *
- * Threading contract mirrors TrackRuntime:
- *  - tapAudioFloat() / tapAudioDouble() are strictly wait-free, lock-free, and
- *    heap-allocation-free for the real-time audio thread.
+ * Threading & lock-ordering contract mirrors TrackRuntime:
+ *  - tapAudioFloat() / tapAudioDouble() are strictly lock-free atomic on the
+ *    real-time audio thread: zero mutexes, zero heap allocations, zero thread
+ *    joins, zero I/O.
  *  - prepare() / release() / start() / stop() / setSessionGroup() are
  *    serialized under lifecycleMutex_, with independent AudioLifecycleState
  *    and IpcLifecycleState machines.
- *  - workerCvMutex_ is strictly separated from lifecycleMutex_ and never held
- *    across thread joins.
+ *  - Fixed non-RT lock hierarchy (never invert):
+ *      lifecycleMutex_ -> dspMutex_ -> snapshotMutex_
+ *      workerCvMutex_ is never nested with lifecycleMutex_ or held across thread joins.
  */
 class MasterRuntime {
 public:
@@ -67,7 +69,7 @@ public:
     void prepare(double sampleRate, std::size_t numChannels, std::size_t maxBlockSize);
     void release() noexcept;
 
-    // Real-time audio thread entry points (wait-free, zero allocations, read-only on audio pointers)
+    // Real-time audio thread entry points (lock-free atomic, zero heap allocations, read-only on audio pointers)
     void tapAudioFloat(const float* const* channelPtrs,
                        std::size_t numChannels,
                        std::size_t numSamples,

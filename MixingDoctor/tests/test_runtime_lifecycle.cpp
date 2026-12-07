@@ -3,13 +3,17 @@
 #include "md/UdsTransport.hpp"
 #include "TestHarness.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <memory>
 #include <numbers>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -236,9 +240,20 @@ int main() {
         // 4a. Failed send while disconnected
         MD_EXPECT_TRUE(!rawClient.sendPacket(protocol::MessageType::Heartbeat, &hb, sizeof(hb)));
 
-        // 4b. Queue full check (> kMaxClientTxQueue = 128)
-        UdsServer server;
-        MD_EXPECT_EQ(server.start(2, sockDir), TransportBindStatus::Ok);
+        // 4b. Queue full check (> kMaxClientTxQueue = 128) against a non-draining peer socket
+        const auto paths = resolveAndPrepareSocketPaths(2, sockDir);
+        MD_EXPECT_TRUE(paths.valid);
+        (void)::unlink(paths.socketPath.c_str());
+
+        const int listenFd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        MD_EXPECT_TRUE(listenFd >= 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        MD_EXPECT_TRUE(paths.socketPath.size() + 1 <= sizeof(addr.sun_path));
+        std::memcpy(addr.sun_path, paths.socketPath.c_str(), paths.socketPath.size() + 1);
+        MD_EXPECT_EQ(::bind(listenFd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+        MD_EXPECT_EQ(::listen(listenFd, 4), 0);
+
         rawClient.setReconnectBackoffMs(40);
         std::atomic<bool> connected{false};
         rawClient.setCallbacks(
@@ -249,12 +264,19 @@ int main() {
                 }
             });
         rawClient.start(2, sockDir);
+
+        // Accept without reading so the socket buffer fills deterministically even under TSan
+        const int acceptedFd = ::accept(listenFd, nullptr, nullptr);
+        MD_EXPECT_TRUE(acceptedFd >= 0);
         MD_EXPECT_TRUE(waitUntil([&] { return connected.load(std::memory_order_acquire); }));
 
-        // Rapidly flood > 128 packets before flush completes; observe queue cap & droppedTxPackets
+        std::array<uint8_t, 4096> bigPayload{};
+
         int rejectedCount = 0;
-        for (int i = 0; i < 400; ++i) {
-            if (!rawClient.sendPacket(protocol::MessageType::Heartbeat, &hb, sizeof(hb))) {
+        for (int i = 0; i < 1024; ++i) {
+            if (!rawClient.sendPacket(protocol::MessageType::Heartbeat,
+                                      bigPayload.data(),
+                                      static_cast<uint32_t>(bigPayload.size()))) {
                 ++rejectedCount;
             }
         }
@@ -262,7 +284,13 @@ int main() {
         MD_EXPECT_EQ(rawClient.droppedTxPackets(), static_cast<uint64_t>(rejectedCount));
 
         rawClient.stop();
-        server.stop();
+        if (acceptedFd >= 0) {
+            ::close(acceptedFd);
+        }
+        if (listenFd >= 0) {
+            ::close(listenFd);
+        }
+        (void)::unlink(paths.socketPath.c_str());
     }
 
     // 5. Metadata set while disconnected / reconnecting is NOT lost and arrives on MASTER after reconnect

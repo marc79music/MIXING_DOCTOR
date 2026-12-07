@@ -18,7 +18,7 @@
   - `TrackRuntime::stop()`/`release()` could leave pending `Disconnect` frames unsent on `UdsClient` or couple audio preparation with IPC lifetime.
 - **Corrections:**
   - Added `core/include/md/RuntimeLifecycle.hpp` defining orthogonal `IpcLifecycleState` (`Stopped`, `Starting`, `Running`, `Stopping`) and `AudioLifecycleState` (`Released`, `Preparing`, `Prepared`, `Releasing`).
-  - Added wait-free 64-bit atomic `audioGate_` (`kAudioEnabledBit = 1ULL << 63` + `kAudioInFlightMask` + `AudioGateScope` RAII guard) to `TrackRuntime` and `MasterRuntime`. Audio callbacks execute zero locks, zero heap allocations, zero thread joins, and zero I/O.
+  - Added lock-free 64-bit atomic `audioGate_` (`kAudioEnabledBit = 1ULL << 63` + `kAudioInFlightMask` + `AudioGateScope` RAII guard) to `TrackRuntime` and `MasterRuntime`. Audio callbacks execute zero locks, zero heap allocations, zero thread joins, and zero I/O.
   - `prepare()` / `release()` clear `kAudioEnabledBit`, spin-yield until `inFlight == 0` (producer quiescent), then acquire `dspMutex_` (worker quiescent) before mutating `ring_` / `analyzer_` / `numChannels_` / `sampleRate_`.
   - Separated `lifecycleMutex_` from `workerCvMutex_` in `MasterRuntime`; `stop()` preserves audio preparation, `release()` preserves IPC, and destructors invoke `release(); stop();`.
   - Added `txDrainedCv_` + `waitUntilTxDrained(int timeoutMs)` to `UdsClient` (`UdsTransport.hpp`/`.cpp`) for deterministic `Disconnect` flushing without arbitrary unconditional sleep.

@@ -18,6 +18,8 @@ md_add_test(test_uds_transport test_uds_transport.cpp)
 md_add_test(test_audio_integrity test_audio_integrity.cpp)
 md_add_test(test_plugin_runtime test_plugin_runtime.cpp)
 md_add_test(test_runtime_lifecycle test_runtime_lifecycle.cpp)
+md_add_test(test_registration_race test_registration_race.cpp)
+md_add_test(test_plugin_state_lifecycle test_plugin_state_lifecycle.cpp)
 
 add_executable(sim_track_client sim_track_client.cpp)
 target_link_libraries(sim_track_client PRIVATE MixingDoctorCore)

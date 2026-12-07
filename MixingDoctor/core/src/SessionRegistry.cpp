@@ -9,6 +9,45 @@
 
 namespace md {
 
+namespace {
+
+constexpr uint16_t kMinSessionGroupId = 1u;
+constexpr uint16_t kMaxSessionGroupId = 4u;
+constexpr uint32_t kMinSampleRateHz = 8000u;
+constexpr uint32_t kMaxSampleRateHz = 384000u;
+constexpr uint16_t kMinChannels = 1u;
+constexpr uint16_t kMaxChannels = 2u;
+constexpr float kMinValidDb = -200.0f;
+constexpr float kMaxValidDb = 120.0f;
+
+constexpr uint16_t kValidRegistrationFlags =
+    protocol::RegistrationFlags::kHasName |
+    protocol::RegistrationFlags::kHasColour |
+    protocol::RegistrationFlags::kIsMasterBus;
+
+constexpr uint16_t kValidFeatureFlags =
+    protocol::FeatureFlags::kIsPlaying |
+    protocol::FeatureFlags::kIsBypassed |
+    protocol::FeatureFlags::kIsSilent |
+    protocol::FeatureFlags::kDawTimeValid;
+
+constexpr uint32_t kValidHeartbeatFlags =
+    static_cast<uint32_t>(protocol::FeatureFlags::kIsBypassed);
+
+bool isValidDbValue(float v) noexcept {
+    return std::isfinite(v) && v >= kMinValidDb && v <= kMaxValidDb;
+}
+
+bool isValidSampleRate(uint32_t sr) noexcept {
+    return sr >= kMinSampleRateHz && sr <= kMaxSampleRateHz;
+}
+
+bool isValidChannelCount(uint16_t ch) noexcept {
+    return ch >= kMinChannels && ch <= kMaxChannels;
+}
+
+} // namespace
+
 std::size_t SessionRegistry::UuidHash::operator()(const Uuid& id) const noexcept {
     uint64_t h1 = 0;
     uint64_t h2 = 0;
@@ -33,18 +72,24 @@ uint64_t SessionRegistry::steadyNowNs() noexcept {
 
 std::string SessionRegistry::sanitizeTrackName(const char (&raw)[protocol::kTrackNameMaxBytes],
                                                  const Uuid& persistentUid) {
-    std::size_t len = 0;
-    while (len < protocol::kTrackNameMaxBytes && raw[len] != '\0') {
-        ++len;
+    std::string cleaned;
+    cleaned.reserve(protocol::kTrackNameMaxBytes);
+    for (std::size_t i = 0; i < protocol::kTrackNameMaxBytes && raw[i] != '\0'; ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        // Strip ASCII C0 control characters and DEL (0x7F)
+        if (c < 0x20u || c == 0x7Fu) {
+            continue;
+        }
+        cleaned.push_back(static_cast<char>(c));
     }
-    std::string name(raw, len);
-    const bool onlySpaces = std::all_of(name.begin(), name.end(), [](unsigned char c) {
-        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+
+    const bool onlySpaces = std::all_of(cleaned.begin(), cleaned.end(), [](unsigned char c) {
+        return c == ' ';
     });
-    if (name.empty() || onlySpaces) {
+    if (cleaned.empty() || onlySpaces) {
         return "Track " + persistentUid.toShortHex(4);
     }
-    return name;
+    return cleaned;
 }
 
 bool SessionRegistry::handlePacket(uint64_t connectionId,
@@ -105,7 +150,8 @@ bool SessionRegistry::handlePacket(uint64_t connectionId,
         return handleDisconnect(connectionId, msg);
     }
     case protocol::MessageType::MasterControlAck:
-        return true;
+        // MasterControlAck is server->client only; reject if sent client->server
+        return false;
     }
     return false;
 }
@@ -117,7 +163,16 @@ bool SessionRegistry::handleRegistration(
     std::optional<protocol::MasterControlAckPayloadV1>& ackOut) {
     ackOut.reset();
     const Uuid runtimeId = Uuid::fromBytes(msg.runtimeInstanceId);
-    if (connectionId == 0 || runtimeId.isNull() || msg.sessionGroupId > 4u) {
+    Uuid persistentUid = Uuid::fromBytes(msg.persistentTrackUid);
+
+    if (connectionId == 0 ||
+        runtimeId.isNull() ||
+        persistentUid.isNull() ||
+        msg.sessionGroupId < kMinSessionGroupId ||
+        msg.sessionGroupId > kMaxSessionGroupId ||
+        !isValidSampleRate(msg.sampleRate) ||
+        !isValidChannelCount(msg.numChannels) ||
+        (msg.flags & static_cast<uint16_t>(~kValidRegistrationFlags)) != 0u) {
         return false;
     }
 
@@ -131,15 +186,8 @@ bool SessionRegistry::handleRegistration(
         return false;
     }
 
-    Uuid persistentUid = Uuid::fromBytes(msg.persistentTrackUid);
     bool reassigned = false;
-
-    if (persistentUid.isNull()) {
-        do {
-            persistentUid = Uuid::generateV4();
-        } while (persistentToRuntime_.contains(persistentUid));
-        reassigned = true;
-    } else {
+    {
         auto claimIt = persistentToRuntime_.find(persistentUid);
         if (claimIt != persistentToRuntime_.end() && claimIt->second != runtimeId) {
             // Another live runtimeInstanceId currently owns this persistentTrackUid -> duplicated track!
@@ -199,7 +247,10 @@ bool SessionRegistry::handleMetadataUpdate(uint64_t connectionId,
                                            uint64_t nowNs) {
     const Uuid runtimeId = Uuid::fromBytes(msg.runtimeInstanceId);
     const Uuid persistentUid = Uuid::fromBytes(msg.persistentTrackUid);
-    if (connectionId == 0 || runtimeId.isNull() || persistentUid.isNull()) {
+    if (connectionId == 0 ||
+        runtimeId.isNull() ||
+        persistentUid.isNull() ||
+        (msg.flags & static_cast<uint16_t>(~kValidRegistrationFlags)) != 0u) {
         return false;
     }
 
@@ -229,17 +280,22 @@ bool SessionRegistry::handleFeatureFrame(uint64_t connectionId,
                                          uint64_t nowNs) {
     const Uuid runtimeId = Uuid::fromBytes(msg.runtimeInstanceId);
     const Uuid persistentUid = Uuid::fromBytes(msg.persistentTrackUid);
-    if (connectionId == 0 || runtimeId.isNull() || persistentUid.isNull()) {
+    if (connectionId == 0 ||
+        runtimeId.isNull() ||
+        persistentUid.isNull() ||
+        !isValidSampleRate(msg.sampleRate) ||
+        !isValidChannelCount(msg.numChannels) ||
+        (msg.flags & static_cast<uint16_t>(~kValidFeatureFlags)) != 0u) {
         return false;
     }
 
     if (!std::isfinite(msg.dawTimeSec) ||
-        !std::isfinite(msg.rmsDb[0]) || !std::isfinite(msg.rmsDb[1]) ||
-        !std::isfinite(msg.peakDb[0]) || !std::isfinite(msg.peakDb[1])) {
+        !isValidDbValue(msg.rmsDb[0]) || !isValidDbValue(msg.rmsDb[1]) ||
+        !isValidDbValue(msg.peakDb[0]) || !isValidDbValue(msg.peakDb[1])) {
         return false;
     }
     for (std::size_t b = 0; b < protocol::kNumBasicBands; ++b) {
-        if (!std::isfinite(msg.bandEnergyDb[b])) {
+        if (!isValidDbValue(msg.bandEnergyDb[b])) {
             return false;
         }
     }
@@ -277,7 +333,9 @@ bool SessionRegistry::handleHeartbeat(
     std::optional<protocol::MasterControlAckPayloadV1>& ackOut) {
     ackOut.reset();
     const Uuid runtimeId = Uuid::fromBytes(msg.runtimeInstanceId);
-    if (connectionId == 0 || runtimeId.isNull()) {
+    if (connectionId == 0 ||
+        runtimeId.isNull() ||
+        (msg.flags & ~kValidHeartbeatFlags) != 0u) {
         return false;
     }
 
@@ -303,7 +361,9 @@ bool SessionRegistry::handleHeartbeat(
 bool SessionRegistry::handleDisconnect(uint64_t connectionId,
                                        const protocol::HeartbeatPayloadV1& msg) {
     const Uuid runtimeId = Uuid::fromBytes(msg.runtimeInstanceId);
-    if (connectionId == 0 || runtimeId.isNull()) {
+    if (connectionId == 0 ||
+        runtimeId.isNull() ||
+        (msg.flags & ~kValidHeartbeatFlags) != 0u) {
         return false;
     }
 

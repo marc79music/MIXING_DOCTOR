@@ -91,6 +91,7 @@ private:
     std::atomic<TransportBindStatus> bindStatus_{TransportBindStatus::Ok};
 
     std::atomic<bool> stopRequested_{false};
+    std::atomic<bool> running_{false};
     std::atomic<std::size_t> activeConnCount_{0};
     std::thread worker_;
 
@@ -106,7 +107,13 @@ private:
 
 /**
  * Non-realtime AF_UNIX SOCK_STREAM auto-reconnecting client.
- * Never blocks indefinitely; uses bounded poll() + cooperative join().
+ * Never blocks indefinitely; uses bounded poll() + wake pipe + cooperative join().
+ *
+ * Producer safety:
+ *  - sendPacket() is multi-producer thread-safe (MPSC): callers acquire txMutex_,
+ *    re-check connection/stop state under txMutex_ (eliminating TOCTOU races with
+ *    disconnect/stop), serialize sequence assignment & enqueueing, and signal wakePipe_.
+ *  - Single I/O worker thread flushes txQueue_ under txMutex_.
  */
 class UdsClient final : public ITelemetryClientTransport {
 public:
@@ -116,8 +123,8 @@ public:
     UdsClient(const UdsClient&) = delete;
     UdsClient& operator=(const UdsClient&) = delete;
 
-    void setCallbacks(ClientPacketCallback onPacket, ClientStateCallback onStateChange);
-    void setReconnectBackoffMs(int ms) noexcept;
+    void setCallbacks(ClientPacketCallback onPacket, ClientStateCallback onStateChange) override;
+    void setReconnectBackoffMs(int ms) noexcept override;
 
     void start(uint16_t sessionGroupId, const std::string& overrideDir = {}) override;
     void stop() noexcept override;
@@ -125,17 +132,21 @@ public:
     [[nodiscard]] bool sendPacket(protocol::MessageType type,
                                   const void* payload,
                                   uint32_t payloadBytes) override;
-    bool waitUntilTxDrained(int timeoutMs) noexcept;
+    bool waitUntilTxDrained(int timeoutMs) noexcept override;
 
     [[nodiscard]] ClientConnectionState connectionState() const noexcept override;
     [[nodiscard]] std::string resolvedSocketPath() const override;
-    [[nodiscard]] uint64_t droppedTxPackets() const noexcept;
+    [[nodiscard]] uint64_t droppedTxPackets() const noexcept override;
 
 private:
     void runLoop();
     void setState(ClientConnectionState next);
     bool tryConnectOnce();
     void closeFd() noexcept;
+    void openWakePipe() noexcept;
+    void closeWakePipe() noexcept;
+    void signalWakePipe() noexcept;
+    void drainWakePipe() noexcept;
     bool flushTx();
     bool readRx();
 
@@ -147,6 +158,7 @@ private:
     std::string socketPath_;
 
     int fd_ = -1;
+    int wakePipe_[2]{-1, -1};
     int reconnectBackoffMs_ = 1000;
     std::atomic<ClientConnectionState> state_{ClientConnectionState::Disconnected};
     std::atomic<bool> stopRequested_{false};

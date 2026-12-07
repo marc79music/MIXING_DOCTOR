@@ -5,15 +5,10 @@
 
 namespace md::plugin {
 
-namespace {
-constexpr auto kDefaultStartupGracePeriod = std::chrono::milliseconds(200);
-} // namespace
-
 TrackPluginProcessor::TrackPluginProcessor()
     : AudioProcessor(BusesProperties()
                          .withInput("Input", juce::AudioChannelSet::stereo(), true)
                          .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      constructedAt_(std::chrono::steady_clock::now()),
       handle_(std::make_shared<ProcessorHandle<TrackPluginProcessor>>()) {
     sessionGroupParam_ = new juce::AudioParameterInt(
         juce::ParameterID{"sessionGroup", 1},
@@ -38,7 +33,7 @@ TrackPluginProcessor::~TrackPluginProcessor() {
     }
     timerBridge_->stopSafely(timerBridge_);
     runtime_.release();
-    runtime_.stop();
+    stateController_.beginShutdown([this] { runtime_.stop(); });
 }
 
 const juce::String TrackPluginProcessor::getName() const {
@@ -126,15 +121,11 @@ void TrackPluginProcessor::updateTrackProperties(const TrackProperties& properti
 }
 
 void TrackPluginProcessor::getStateInformation(juce::MemoryBlock& destData) {
-    uint16_t grp = 1;
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        if (hasPendingParamSync_) {
-            grp = pendingGroup_;
-        } else {
-            grp = static_cast<uint16_t>(std::clamp(sessionGroupParam_->get(), 1, 4));
-        }
-    }
+    const uint16_t paramGrp =
+        (sessionGroupParam_ != nullptr)
+            ? static_cast<uint16_t>(std::clamp(sessionGroupParam_->get(), 1, 4))
+            : uint16_t{1};
+    const uint16_t grp = stateController_.getStateGroup(paramGrp);
     saveTrackStateXml(destData, grp, runtime_.persistentTrackUid());
 }
 
@@ -148,70 +139,49 @@ void TrackPluginProcessor::setStateInformation(const void* data, int sizeInBytes
         runtime_.setPersistentTrackUid(loadedUid);
     }
 
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        pendingGroup_ = loadedGroup;
-        hasPendingParamSync_ = true;
-        stateRestored_ = true;
-        appliedGroup_ = loadedGroup;
-        if (!runtimeStarted_) {
-            runtimeStarted_ = true;
-            runtime_.start(loadedGroup);
-        } else {
-            runtime_.setSessionGroup(loadedGroup);
-        }
-    }
+    const uint64_t stateGen = stateController_.onSetStateInformation(loadedGroup);
+    stateController_.reconcileFromStateLoad(
+        [this](uint16_t grp) { runtime_.start(grp); },
+        [this](uint16_t grp) { runtime_.setSessionGroup(grp); });
 
     if (auto* mm = juce::MessageManager::getInstanceWithoutCreating();
         mm != nullptr && mm->isThisTheMessageThread()) {
-        applyPendingStateOnMessageThread();
+        applyPendingStateOnMessageThread(stateGen);
     } else if (mm != nullptr) {
         auto h = handle_;
-        juce::MessageManager::callAsync([h] {
+        juce::MessageManager::callAsync([h, stateGen] {
             std::lock_guard<std::mutex> lock(h->mutex);
             if (h->owner != nullptr) {
-                h->owner->applyPendingStateOnMessageThread();
+                h->owner->applyPendingStateOnMessageThread(stateGen);
             }
         });
     }
 }
 
-void TrackPluginProcessor::applyPendingStateOnMessageThread() {
-    uint16_t groupToApply = 1;
-    bool shouldApplyParam = false;
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        if (hasPendingParamSync_) {
-            groupToApply = pendingGroup_;
-            hasPendingParamSync_ = false;
-            shouldApplyParam = true;
-        }
+void TrackPluginProcessor::applyPendingStateOnMessageThread(
+    std::optional<uint64_t> expectedGeneration) {
+    const auto sync = stateController_.beginParamSync(expectedGeneration);
+    if (!sync.has_value()) {
+        return;
     }
-    if (shouldApplyParam && sessionGroupParam_ != nullptr) {
-        *sessionGroupParam_ = static_cast<int>(groupToApply);
+    if (sessionGroupParam_ != nullptr) {
+        *sessionGroupParam_ = static_cast<int>(sync->group);
     }
+    stateController_.finishParamSync(sync->generation);
 }
 
 void TrackPluginProcessor::onTimerTick() {
-    applyPendingStateOnMessageThread();
+    applyPendingStateOnMessageThread(std::nullopt);
 
-    const uint16_t paramGroup = static_cast<uint16_t>(std::clamp(sessionGroupParam_->get(), 1, 4));
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        if (!runtimeStarted_) {
-            const bool graceElapsed =
-                (std::chrono::steady_clock::now() - constructedAt_) >= kDefaultStartupGracePeriod;
-            if (stateRestored_ || paramGroup != 1u || graceElapsed) {
-                const uint16_t initialGroup = stateRestored_ ? pendingGroup_ : paramGroup;
-                appliedGroup_ = initialGroup;
-                runtimeStarted_ = true;
-                runtime_.start(initialGroup);
-            }
-        } else if (!hasPendingParamSync_ && paramGroup != appliedGroup_) {
-            appliedGroup_ = paramGroup;
-            runtime_.setSessionGroup(paramGroup);
-        }
-    }
+    const uint16_t paramGroup =
+        (sessionGroupParam_ != nullptr)
+            ? static_cast<uint16_t>(std::clamp(sessionGroupParam_->get(), 1, 4))
+            : uint16_t{1};
+
+    stateController_.reconcileOnTimer(
+        paramGroup,
+        [this](uint16_t grp) { runtime_.start(grp); },
+        [this](uint16_t grp) { runtime_.setSessionGroup(grp); });
 
     if (runtime_.consumeUidReassignedFlag()) {
         updateHostDisplay(ChangeDetails{}.withNonParameterStateChanged(true));

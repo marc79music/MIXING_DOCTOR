@@ -20,12 +20,12 @@ struct PlayheadSnapshot {
 };
 
 /**
- * Lock-free, wait-free planar Single-Producer Single-Consumer (SPSC) audio ring buffer.
+ * Lock-free planar Single-Producer Single-Consumer (SPSC) audio ring buffer.
  *
  * Threading contract:
  *  - allocate() / reset() must ONLY be called when neither producer nor consumer is active
  *    (e.g., prepareToPlay before audio callbacks start or after worker is stopped).
- *  - pushBlock() is strictly wait-free and allocation-free for the real-time audio thread.
+ *  - pushBlock() is strictly lock-free atomic and allocation-free for the real-time audio thread.
  *    If fewer input channels than configured ring channels are provided (or any input pointer
  *    is null), unused/null configured channels are explicitly zero-filled so stale samples
  *    from prior blocks are never exposed.
@@ -106,13 +106,13 @@ public:
         return droppedSamples_.load(std::memory_order_relaxed);
     }
 
-    // Audio thread ONLY (wait-free, zero allocations, zero syscalls, drop-newest on overflow)
+    // Audio thread ONLY (lock-free atomic, zero heap allocations, zero syscalls, drop-newest on overflow)
     bool pushBlock(const float* const* channelPtrs,
                    std::size_t numChannels,
                    std::size_t numSamples,
                    const PlayheadSnapshot& playhead) noexcept {
         if (numSamples == 0) {
-            updatePlayheadWaitFree(playhead);
+            updatePlayheadLockFree(playhead);
             return true;
         }
         if (capacity_ == 0 || channelPtrs == nullptr || numChannels == 0) {
@@ -125,7 +125,7 @@ public:
 
         if (numSamples > freeSpace) {
             droppedSamples_.fetch_add(static_cast<uint64_t>(numSamples), std::memory_order_relaxed);
-            updatePlayheadWaitFree(playhead);
+            updatePlayheadLockFree(playhead);
             return false;
         }
 
@@ -154,7 +154,7 @@ public:
             }
         }
 
-        updatePlayheadWaitFree(playhead);
+        updatePlayheadLockFree(playhead);
         writePos_.store(w + numSamples, std::memory_order_release);
         return true;
     }
@@ -200,7 +200,7 @@ public:
         return toRead;
     }
 
-    // Worker thread ONLY (wait-free/lock-free consistent read without fences)
+    // Worker thread ONLY (lock-free seqlock consistent read without fences)
     bool tryReadLatestPlayhead(PlayheadSnapshot& out) const noexcept {
         const uint64_t s1 = playheadSeq_.load(std::memory_order_acquire);
         if ((s1 & 1u) != 0u) {
@@ -223,7 +223,7 @@ public:
     }
 
 private:
-    void updatePlayheadWaitFree(const PlayheadSnapshot& playhead) noexcept {
+    void updatePlayheadLockFree(const PlayheadSnapshot& playhead) noexcept {
         const uint64_t s = playheadSeq_.load(std::memory_order_relaxed);
         playheadSeq_.store(s + 1u, std::memory_order_release);
         playheadDawTimeBits_.store(std::bit_cast<uint64_t>(playhead.dawTimeSec), std::memory_order_relaxed);

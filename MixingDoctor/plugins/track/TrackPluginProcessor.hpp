@@ -1,14 +1,14 @@
 #pragma once
 
 #include "MixingDoctorPluginUtils.hpp"
+#include "md/PluginStateController.hpp"
 #include "md/TrackRuntime.hpp"
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
-#include <chrono>
 #include <cstdint>
 #include <memory>
-#include <mutex>
+#include <optional>
 
 namespace md::plugin {
 
@@ -62,18 +62,11 @@ private:
     friend class SafeProcessorTimer<TrackPluginProcessor>;
 
     void onTimerTick();
-    void applyPendingStateOnMessageThread();
+    void applyPendingStateOnMessageThread(std::optional<uint64_t> expectedGeneration = std::nullopt);
 
     juce::AudioParameterInt* sessionGroupParam_ = nullptr;
     TrackRuntime runtime_;
-
-    std::mutex stateMutex_;
-    uint16_t appliedGroup_ = 1;
-    uint16_t pendingGroup_ = 1;
-    bool hasPendingParamSync_ = false;
-    bool stateRestored_ = false;
-    bool runtimeStarted_ = false;
-    std::chrono::steady_clock::time_point constructedAt_;
+    PluginStateController stateController_;
 
     std::shared_ptr<ProcessorHandle<TrackPluginProcessor>> handle_;
     std::shared_ptr<SafeProcessorTimer<TrackPluginProcessor>> timerBridge_;

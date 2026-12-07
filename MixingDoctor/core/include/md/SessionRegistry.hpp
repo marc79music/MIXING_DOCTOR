@@ -55,12 +55,18 @@ struct SessionSnapshot {
 /**
  * Thread-safe central session registry managing 3-tier track identity,
  * strict per-connection ownership, duplicate runtime/persistent UID rules,
- * packet validation prior to state mutation, metadata fallback, feature
- * aggregation, and stale heartbeat pruning.
+ * strict packet validation prior to state mutation, metadata fallback,
+ * feature aggregation, and stale heartbeat pruning.
  *
- * Connection Ownership Rules:
- *  - Every registered TrackEntry is bound to a non-zero originating connectionId.
- *  - While a runtimeInstanceId is actively registered on connectionId C1, any
+ * Pre-Mutation Validation & Ownership Rules:
+ *  - Every packet validates connectionId != 0, magic, version, exact payload size,
+ *    and rejects client->server MasterControlAck or unknown message types.
+ *  - Register strictly requires non-null runtimeInstanceId, non-null persistentTrackUid,
+ *    sessionGroupId in [1..4] (zero clamping), sampleRate in [8000..384000],
+ *    numChannels in {1, 2}, valid registration flags, and sanitized trackName.
+ *  - FeatureFrame strictly requires finite values, valid audio dB ranges,
+ *    sampleRate in [8000..384000], numChannels in {1, 2}, and valid feature flags.
+ *  - While a runtimeInstanceId is actively bound to connectionId C1, any
  *    Register attempt for that same runtimeInstanceId from a different
  *    connectionId C2 != C1 is rejected without disturbing C1 or mutating state.
  *  - MetadataUpdate, FeatureFrame, Heartbeat, and Disconnect are accepted ONLY

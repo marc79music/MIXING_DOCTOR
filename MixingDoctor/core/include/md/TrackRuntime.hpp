@@ -13,6 +13,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -49,22 +51,26 @@ struct TrackUiSnapshot {
 /**
  * Non-JUCE runtime engine for MIXING DOCTOR TRACK.
  *
- * Threading contract:
- *  - tapAudioFloat() / tapAudioDouble() are strictly wait-free, lock-free, and
- *    heap-allocation-free for the real-time audio callback. They NEVER acquire
- *    any mutex, join any thread, perform socket/file I/O, allocate memory, or
- *    mutate the caller's audio buffers.
- *  - prepare() / release() / start() / stop() / setSessionGroup() are
- *    non-realtime lifecycle methods serialized under lifecycleMutex_.
+ * Threading & lock-ordering contract:
+ *  - tapAudioFloat() / tapAudioDouble() are strictly lock-free atomic on the real-time
+ *    audio thread: they perform zero mutex locks, zero heap allocations, zero thread
+ *    joins, zero socket/file I/O, and never mutate the caller's audio buffers.
+ *    (audioGate_ uses lock-free std::atomic<uint64_t> and pushes into a bounded SPSC
+ *    ring buffer without blocking.)
+ *  - prepare() / release() / start() / stop() / setSessionGroup() are non-realtime
+ *    lifecycle methods serialized under lifecycleMutex_.
  *    Audio preparation (AudioLifecycleState) and IPC/worker execution
  *    (IpcLifecycleState) are completely independent and safe in any ordering.
- *  - ring_ and analyzer_ reset/reallocation occur ONLY after:
- *      1) audioGate_ enabled bit is cleared and in-flight RT tap count reaches 0, AND
- *      2) dspMutex_ is held so the worker consumer is guaranteed inactive.
+ *  - Fixed non-RT lock hierarchy (never invert):
+ *      lifecycleMutex_ -> workerLifecycleMutex_ -> dspMutex_ -> metaMutex_
+ *      workerLifecycleMutex_ / lifecycleMutex_ -> txControlMutex_ -> client transport
+ *      (Note: metaMutex_ and txControlMutex_ are never nested across blocking sends;
+ *       snapshotMutex_ is always a leaf lock.)
  */
 class TrackRuntime {
 public:
     TrackRuntime();
+    explicit TrackRuntime(std::unique_ptr<ITelemetryClientTransport> customTransport);
     ~TrackRuntime();
 
     TrackRuntime(const TrackRuntime&) = delete;
@@ -90,10 +96,16 @@ public:
     [[nodiscard]] IpcLifecycleState ipcState() const noexcept;
     [[nodiscard]] AudioLifecycleState audioState() const noexcept;
     [[nodiscard]] bool hasPendingMetadata() const;
+    [[nodiscard]] bool hasPendingRegistration() const;
+    [[nodiscard]] bool isRegistrationComplete() const;
+    [[nodiscard]] uint64_t metadataGeneration() const;
+    [[nodiscard]] uint64_t desiredRegistrationGeneration() const;
+    [[nodiscard]] uint64_t sentRegistrationGeneration() const;
+    [[nodiscard]] uint64_t ackedRegistrationGeneration() const;
     [[nodiscard]] bool consumeUidReassignedFlag() noexcept;
     [[nodiscard]] TrackUiSnapshot snapshot() const;
 
-    // Real-time audio thread entry points (wait-free, zero allocations, read-only on audio pointers)
+    // Real-time audio thread entry points (lock-free atomic, zero heap allocations, read-only on audio pointers)
     void tapAudioFloat(const float* const* channelPtrs,
                        std::size_t numChannels,
                        std::size_t numSamples,
@@ -113,6 +125,7 @@ private:
     static_assert(std::atomic<uint64_t>::is_always_lock_free,
                   "TrackRuntime audioGate_ requires lock-free std::atomic<uint64_t>");
 
+    void initClientCallbacks();
     void startLocked(uint16_t sessionGroupId, const std::string& overrideSocketDir);
     void stopLocked() noexcept;
     void releaseLocked() noexcept;
@@ -121,8 +134,14 @@ private:
     void startWorker();
     void stopWorker() noexcept;
     void workerLoop();
-    void sendRegistration();
-    void sendMetadataUpdate();
+    [[nodiscard]] bool hasPendingControlWorkLocked() const noexcept;
+    [[nodiscard]] bool sendRegistration();
+    [[nodiscard]] bool sendMetadataUpdate();
+    [[nodiscard]] bool sendFeatureFrame(const AnalysisResult& res,
+                                        const PlayheadSnapshot& ph,
+                                        uint64_t droppedSamplesSnapshot,
+                                        std::size_t localChannels,
+                                        double localSampleRate);
     void sendHeartbeat(uint64_t nowNs);
     void handleServerPacket(const RawPacket& pkt);
     void updateSnapshotFromResult(const AnalysisResult& res, const PlayheadSnapshot& ph);
@@ -133,14 +152,22 @@ private:
     mutable std::mutex lifecycleMutex_;
     mutable std::mutex dspMutex_;
     mutable std::mutex metaMutex_;
+    std::mutex txControlMutex_;
+
     Uuid persistentTrackUid_;
     std::string trackName_;
     uint32_t colourArgb_ = 0xFF5A6578u;
     bool hasHostName_ = false;
     bool hasHostColour_ = false;
-    bool metadataDirty_ = false;
-    bool registrationPending_ = false;
-    uint64_t metadataGeneration_ = 0;
+    bool connectionEstablished_ = false;
+    uint64_t metadataGeneration_ = 1;
+    uint64_t desiredRegGeneration_ = 0;
+    uint64_t lastDispatchedRegGeneration_ = 0;
+    uint64_t sentRegGeneration_ = 0;
+    uint64_t ackedRegGeneration_ = 0;
+    uint64_t dirtyMetaGeneration_ = 0;
+    uint64_t sentMetaGeneration_ = 0;
+    std::deque<uint64_t> inFlightRegGenerations_;
     std::string overrideSocketDir_;
 
     std::atomic<uint16_t> sessionGroupId_{1};
@@ -164,7 +191,7 @@ private:
     std::vector<float> drainL_;
     std::vector<float> drainR_;
 
-    UdsClient client_;
+    std::unique_ptr<ITelemetryClientTransport> client_;
 
     std::mutex workerLifecycleMutex_;
     std::condition_variable workerCv_;

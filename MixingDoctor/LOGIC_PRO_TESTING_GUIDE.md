@@ -1,4 +1,4 @@
-# MIXING DOCTOR — Logic Pro 11 Testing Guide (Phase 0 Step 0.3.1)
+# MIXING DOCTOR — Logic Pro 11 Testing Guide (Phase 0 Step 0.3.2)
 
 > **Important:** Until these tests are physically executed on Apple Silicon macOS with Logic Pro 11, Logic compatibility, JUCE parameter/state reload ordering, and XPC socket traversal remain **UNVERIFIED ASSUMPTIONS**, not proven facts.
 
@@ -44,7 +44,7 @@ Verify `./scripts/install_step0_3.sh` exits `0` (not `2`) and both return `AU VA
 3. Resume playback -> confirm telemetry resumes immediately with `0` dropped audio samples.
 
 ### Test 5: Project Save, Close, Quit, and Reopen (Including Non-Default Group 2..4)
-1. Set both MASTER and TRACK instances to **Group 3** (verifies Phase 0.3.1 deferred state-restore startup synchronization avoids transiently binding `Group 1`).
+1. Set both MASTER and TRACK instances to **Group 3** (verifies Phase 0.3.2 `PluginStateController` lock-release+reconcile state-restore startup synchronization avoids transiently binding `Group 1`).
 2. Save the `.logicx` project, close the project, and **quit Logic Pro 11 completely**.
 3. Relaunch Logic Pro 11 and reopen the `.logicx` project.
 4. Verify:
