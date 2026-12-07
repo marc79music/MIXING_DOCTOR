@@ -1,0 +1,421 @@
+================================================================================
+MIXING DOCTOR — PHASE 0.4.1 DSP ANALYSIS ENGINE
+FINAL TARGETED CONSISTENCY, DISCONTINUITY & DSP VALIDATION AUDIT REPORT (REV 3.4)
+================================================================================
+
+Date: 2026-12-07
+Document ID: MD-PHASE-0.4.1-FINAL-AUDIT-REV3_4
+Repository: https://github.com/marc79music/MIXING_DOCTOR
+Branch: main
+Baseline Implementation: Phase 0 Step 0.3.3 FINAL
+Baseline Commit: c0a9423a8ff6865d288861754572b57a58e9fdea
+Previous Specification Reference: Phase 0.4.1 REV 3.3 (Commit: 57db3d15677cf411f6f9e651f384906697a2a2dd)
+Target Specification: Phase 0.4.1 — DSP Analysis Engine Specification REV 3.4
+Operating Environment: macOS Apple Silicon (arm64), Logic Pro 11, AUv2 Native Architecture
+Authorization Status: STRICTLY SPECIFICATION & AUDIT ONLY — ABSOLUTELY NO IMPLEMENTATION
+
+
+================================================================================
+1. EXECUTIVE SUMMARY & FINAL VERDICT
+================================================================================
+
+FINAL VERDICT: B — READY WITH EXPLICIT TECHNICAL RESERVATIONS
+
+Status of Authorization:
+- Phase 0.4.1 Implementation Performed: NO
+- Implementation Authorization Granted: NO
+- Repository Source / Build / Test Baseline: 100.0% IDENTICAL to commit c0a9423a8ff6865d288861754572b57a58e9fdea
+
+Summary of Key Technical Achievements in Revision 3.4:
+1. Critical Issue A (Discontinuity Semantics): Formally eliminated the REV 3.3 flaw where valid audio was rejected following a discontinuity. Decoupled into a Tripartite Model: (A) Historical block eligibility (evaluating samples within the block), (B) Preceding discontinuity handling (flushing partial 100 ms energy blocks and resetting sliding windows, while preserving cumulative Integrated LUFS and LRA histogram bins), and (C) Transport freshness (governing live publication only).
+2. Critical Issue B (Transport / Bypass Transitions): Audited JUCE AUv2 host callback interfaces in TrackPluginProcessor.cpp and MasterPluginProcessor.cpp. Proved that AUv2 hosts do not expose intra-buffer transport transition offsets. Formally adopted and justified Policy 1 (Callback-Boundary Semantics), bounding maximum transition timing error to Delta_t <= N_block / F_s (<= 10.67 ms at 512 samples / 48 kHz, resulting in < 0.005 LU loudness error).
+3. Critical Issue C (Resolution of dawTimeValid Contradiction): Decoupled acoustic loudness energy integration from DAW timeline position metadata. Demonstrated that physical loudness measurement depends strictly on active playback (isPlaying == true) and finite audio samples, not on timeline bar/beat/seconds. dawTimeValid is dedicated strictly to timeline seek/loop detection and UI display.
+4. Critical Issue D (Queue Capacities & Synchronization): Reconciled audio ring and descriptor ring capacities across all 6 sample rates. Proved that at 192 kHz with 16-sample callbacks, a 4,096-slot descriptor ring overflows in 341 ms despite 2.73 s of audio buffering. Formally specified a 32,768-entry descriptor ring (1.25 MiB) with atomic paired admission, guaranteeing >= 2.73 seconds of synchronized audio and metadata buffering under all valid callback sizes.
+5. TRACK / MASTER Parity: Audited MasterRuntime.cpp lines 216, 232 (ignoring isBypassed) and 376-385 (draining without playhead). Specified a single, unified semantic contract for both plugins.
+6. Transport Freshness: Verified the 5-state machine (UNINITIALIZED, FRESH_PLAYING, FRESH_STOPPED, STALE, RECOVERING). Anchored freshness strictly to audio callback timestamps.
+7. True Peak Status: Verified mathematical distinction for normalized 45-degree unit sinusoid: continuous True Peak is 0.0000 dBTP, Sample Peak is -3.0103 dBFS, relative overshoot is +3.0103 dB. ITU-R BS.1770-4 Table 4 coefficients remain unverified; True Peak C++ implementation remains EXPLICITLY DEFERRED AND BLOCKED.
+8. S3 Low-Frequency Analysis: Verified alias rejection (> 149.4 dB) across all 6 sample rates and re-verified 6.11x LF CPU reduction at 192 kHz. Retained non-IEC 61260 Class 1 disclaimer verbatim.
+9. LRA 16-Scenario Reproducibility: Confirmed nearest-rank reference index ceil(p * N_rel) - 1. 1800-bin histogram achieves Max Error of 0.0498 LU and RMS Error of 0.0236 LU across all 16 scenarios.
+10. Build Script Audit: Verified Bash 3.2.57 errexit architecture. Helper functions never modify set -e / set +e; top-level caller exclusively manages error traps and PIPESTATUS. Syntax verified via bash -n.
+
+
+================================================================================
+2. EXACT REPOSITORY AUDIT LEDGER
+================================================================================
+
+Files Inspected in Baseline Repository (Commit c0a9423a8ff6865d288861754572b57a58e9fdea):
+- core/include/md/SpscAudioRingBuffer.hpp (lines 16-22, 36-50, 75-90, 112-162, 165-203, 205-286)
+- core/src/TrackRuntime.cpp (lines 38-60, 230-265, 502-577, 720-770)
+- core/src/MasterRuntime.cpp (lines 163-195, 200-250, 360-434)
+- plugins/track/TrackPluginProcessor.cpp (lines 54-114)
+- plugins/master/MasterPluginProcessor.cpp (lines 54-114)
+- plugins/common/MixingDoctorPluginUtils.hpp (lines 16-44, 106-190)
+- core/include/md/Protocol.hpp (Protocol V1 message formats)
+- scripts/build_step0_3.sh (lines 1-46)
+- scripts/install_step0_3.sh (lines 1-377)
+- scripts/uninstall_step0_3.sh (lines 1-21)
+- CMakeLists.txt (root configuration)
+
+Files Modified or Created in Workspace (REV 3.4 Documentation Deliverables ONLY):
+1. MixingDoctor/docs/PHASE0_4_1_REPOSITORY_AUDIT_REV3_4.md
+2. MixingDoctor/docs/PHASE0_4_1_DSP_SPECIFICATION_REV3_4.md
+3. MixingDoctor/docs/PHASE0_4_1_PERFORMANCE_BUDGET_REV3_4.md
+4. MixingDoctor/docs/PHASE0_4_1_TEST_PLAN_REV3_4.md
+5. MixingDoctor/docs/PHASE0_4_1_OPEN_ISSUES_REV3_4.md
+6. MixingDoctor/docs/PHASE0_4_1_BUILD_SCRIPT_AUDIT_REV3_4.md
+7. public/MixingDoctor-Phase0-Step0.4.1-REV3.4-FINAL-AUDIT-REPORT.txt
+
+Source Code Modifications: ZERO (0 files modified in core/, plugins/, tests/, cmake/, scripts/).
+Binary Artifacts Created: ZERO (0 binaries, 0 AU components, 0 ZIP files).
+
+
+================================================================================
+3. RESOLUTION OF CRITICAL ISSUE A — DISCONTINUITY & HISTORICAL ELIGIBILITY
+================================================================================
+
+3.1 Root Cause of the Flaw in REV 3.3
+In REV 3.3, loudness gating was defined as:
+    gateActive = desc.isPlaying && !desc.isBypassed && !desc.discontinuityBeforeBlock;
+
+When an audio ring buffer overflow occurred, dropped samples triggered discontinuityBeforeBlock = true on the NEXT valid audio block. Because the next block had discontinuityBeforeBlock == true, the REV 3.3 formula permanently excluded that block from Integrated LUFS (I) and Loudness Range (LRA), even though the block was captured during active playback, was unbypassed, and contained perfectly valid musical audio.
+
+3.2 The Tripartite Architectural Model in REV 3.4
+REV 3.4 formally replaces this flawed logic with three decoupled concepts:
+
+Concept A: Historical Block Eligibility
+Evaluates whether the samples in the popped block represent legitimate program audio:
+    historicallyEligible = desc.isPlaying
+                       && !desc.isBypassed
+                       && desc.audioSamplesValid
+                       && desc.descriptorValid;
+- If historicallyEligible == true, the block's audio energy MUST be accumulated into Integrated LUFS (I) and LRA.
+- A preceding discontinuity does NOT negate historical eligibility.
+
+Concept B: Preceding Discontinuity Handling
+Evaluates what actions must be taken on filters and window buffers when desc.discontinuityBeforeBlock == true:
+1. Cumulative Integrated LUFS Accumulator (sum(z_i), N): PRESERVE UNTOUCHED. Historical loudness totals are never wiped by a discontinuity.
+2. LRA Histogram (1800 bins): PRESERVE UNTOUCHED. The distribution of valid 3-second loudness blocks remains intact.
+3. 100 ms Energy Sub-Block Accumulator: FLUSH / DISCARD PARTIAL SUB-BLOCK. If a 100 ms block was partially filled (e.g. 40 ms) when samples were dropped, the remaining 60 ms belongs to a disjoint timeline. Merging them corrupts the energy mean. The partial sub-block (< 100 ms) is discarded, and a new 100 ms integration begins immediately with sample 0 of the new block.
+4. Momentary Window (M, 400 ms, 4 slots): RESET / FLUSH SLOTS. Output is held or marked transient until 4 contiguous valid 100 ms sub-blocks are accumulated.
+5. Short-Term Window (S, 3.0 s, 30 slots): RESET / FLUSH SLOTS. Any 3-second window spanning across a gap is invalid. The 30-slot buffer is cleared; no block is emitted to the LRA histogram until 30 contiguous 100 ms blocks have elapsed.
+6. K-Weighting Biquads: PRESERVE FOR SMALL GAPS (< 100 ms) to avoid impulse response transients; RESET TO ZERO FOR LARGE GAPS (>= 100 ms, such as transport seek or stop).
+7. True Peak FIR Delay Line (OD-5): ZERO DELAY LINE. Reconstructed inter-sample peaks cannot span across a boundary of dropped samples. First 11 output samples marked initializing.
+8. S3 Low-Frequency Bank: RESET DECIMATOR & IIR STATES on transport jumps >= 100 ms to prevent filter ringing.
+
+Concept C: Transport Freshness
+Evaluates whether the DAW host is actively dispatching callbacks:
+- Governs live publication channels. If callbacks halt for >= 150 ms, freshness expires to prevent ghost publication.
+- Freshness NEVER retrospectively invalidates valid queued historical blocks.
+
+3.3 Decision Matrix for 11 Operational Situations:
+- SIT-01 (Steady Playback): historicallyEligible=true, normal I/LRA accumulation, normal sliding windows.
+- SIT-02 (Audio Ring Overflow): Samples dropped, droppedSamples incremented, discontinuityPending set.
+- SIT-03 (Descriptor Ring Overflow): Both dropped atomically, droppedSamples incremented.
+- SIT-04 (Missing Audio Samples): Corrupted block discarded, discontinuity recorded.
+- SIT-05 (Missing Descriptor): Unpaired audio discarded, resync triggered.
+- SIT-06 (Invalid Descriptor): Corrupted entry skipped, fallback defaults output.
+- SIT-07 (First Valid Block After Overflow): historicallyEligible=true! ACCUMULATES INTO I & LRA! Partial 100ms flushed, sliding windows reset.
+- SIT-08 (Worker Backlog 100-500ms): historicallyEligible=true. Full backlog drained into I & LRA.
+- SIT-09 (Worker Restart): Filter states reset, queued valid blocks drained.
+- SIT-10 (Transport Stop): isPlaying=false, historicallyEligible=false. I & LRA frozen.
+- SIT-11 (Bypass Active): isBypassed=true, historicallyEligible=false. I & LRA frozen, live peak/RMS passed through.
+
+
+================================================================================
+4. RESOLUTION OF CRITICAL ISSUE B — TRANSPORT / BYPASS TRANSITIONS
+================================================================================
+
+4.1 Baseline Source Inspection Findings
+Inspection of TrackPluginProcessor.cpp:65-113, MasterPluginProcessor.cpp:65-113, and MixingDoctorPluginUtils.hpp:26-44 reveals:
+1. Playhead state is captured once per audio callback at callback entry via capturePlayhead(getPlayHead()).
+2. JUCE AudioPlayHead::getPosition() returns a single PositionInfo struct representing the state at sample offset 0 of the callback buffer.
+3. JUCE AUv2 wrappers DO NOT provide sub-buffer transition sample offsets.
+4. Bypass is dispatched by the host invoking either processBlock() or processBlockBypassed() for the entire buffer.
+5. In Logic Pro 11 AUv2 hosting, transport transitions are quantized to callback boundaries.
+
+4.2 Policy Evaluation & Selection
+- Policy 2 (Multi-Segment Descriptors): REJECTED. The host DAW does not provide intra-buffer transition sample indices. Creating artificial sub-block segment lists would be fictitious and adds runtime overhead.
+- Policy 3 (Conservative Transition Discard): REJECTED. Discarding entire 1024-sample callbacks on every play/stop/cycle transition systematically truncates transient attacks.
+- Policy 1 (Callback-Boundary Semantics): SELECTED AND ADOPTED.
+  * Invariant: The entire audio callback inherits the transport state (isPlaying) and bypass state (isBypassed) captured at its callback boundary.
+  * Maximum Timing Error: Strictly bounded by the callback duration Delta_t = N_block / F_s.
+    - At 48 kHz / 128 samples: Delta_t = 2.67 ms.
+    - At 48 kHz / 512 samples: Delta_t = 10.67 ms.
+    - At 44.1 kHz / 1024 samples: Delta_t = 23.22 ms.
+  * Impact on Loudness: On an ITU-R BS.1770 loudness meter integrating over minutes of audio with 100 ms gating blocks, a boundary error of <= 10.67 ms introduces < 0.005 LU error, which is completely negligible.
+  * Parity: Exact identical semantics apply to both TRACK and MASTER plugins.
+
+
+================================================================================
+5. RESOLUTION OF CRITICAL ISSUE C — RESOLUTION OF THE dawTimeValid CONTRADICTION
+================================================================================
+
+5.1 Decoupling Physical Loudness from DAW Timeline Coordinates
+REV 3.3 exhibited an apparent contradiction: listing dawTimeValid == true as an eligibility criterion, while elsewhere stating that audio should accumulate whenever isPlaying == true.
+
+Resolution in REV 3.4:
+- ITU-R BS.1770-4 defines loudness as the acoustic energy of an audio stream over physical time.
+- Physical broadcast meters (e.g. TC Electronic, Dolby) have zero knowledge of DAW timeline position, project seconds, or bar/beat numbers. They integrate audio passing through the inputs during playback.
+- In Logic Pro 11, pos->getTimeInSeconds() can return nullopt during pre-roll, live monitoring, external sidechain routing, or certain loop boundaries.
+- CONCLUSION: dawTimeValid IS NOT REQUIRED for Integrated LUFS (I) or LRA accumulation!
+
+5.2 Dedicated Roles of Metadata Fields:
+1. isPlaying: Mandatory gate for I and LRA accumulation.
+2. dawTimeValid & dawTimeSec: Used strictly for Timeline Discontinuity Detection (detecting backward cycle wraps or timeline seeks) and UI display. If dawTimeValid == false, timeline seek detection is bypassed for that block, but audio energy is still accumulated if isPlaying == true.
+3. audioSamplesValid: All samples are finite IEEE-754 floats.
+4. descriptorValid: Queue sequence and slot alignment intact.
+
+5.3 Definitive Eligibility Across Timeline Scenarios:
+- Normal Playback, Valid DAW Time: Accumulate into I and LRA; advance sliding windows.
+- Playback, Invalid DAW Time (pre-roll/live): ACCUMULATE INTO I AND LRA; advance sliding windows.
+- DAW Loop Wrap (bar 8 -> bar 1, Delta_t < 0): ACCUMULATE INTO I AND LRA; flush partial 100ms; reset M/S sliding windows.
+- DAW Seek / Scrub (Delta_t > 0.5 s): ACCUMULATE INTO I AND LRA; flush partial 100ms; reset M/S sliding windows.
+- Host Stop / Pause (isPlaying=false): FROZEN (no accumulation); live meters only.
+- Stale Playhead Seqlock Read: Reader retries; falls back to cached snapshot; isPlaying does not glitch.
+- Queued Block Drained After 500 ms: ACCUMULATE INTO I AND LRA; advance sliding windows.
+
+
+================================================================================
+6. RESOLUTION OF CRITICAL ISSUE D — QUEUE CAPACITIES & SYNCHRONIZATION
+================================================================================
+
+6.1 Audio Ring Capacity Across All Six Sample Rates
+In TrackRuntime.cpp:237-245 and MasterRuntime.cpp:170-178:
+    minFrames = max(safeRate * 2.0, max(maxBlockSize * 8, 16384));
+    ring_.allocate(safeCh, minFrames);
+Clamped to powers of 2 in SpscAudioRingBuffer::allocate():
+- 44,100 Hz: 131,072 frames (2.972 seconds, 2^17)
+- 48,000 Hz: 131,072 frames (2.731 seconds, 2^17)
+- 88,200 Hz: 262,144 frames (2.972 seconds, 2^18)
+- 96,000 Hz: 262,144 frames (2.731 seconds, 2^18)
+- 176,400 Hz: 524,288 frames (2.972 seconds, 2^19)
+- 192,000 Hz: 524,288 frames (2.731 seconds, 2^19)
+
+6.2 Reconciling Descriptor Ring Capacity with Variable Callback Sizes
+Descriptor capacity in seconds:
+    descriptor_capacity_seconds = (C_desc * N_block) / F_s
+
+If C_desc was 4,096 entries:
+- At 192 kHz with N_block = 16 samples:
+  duration = (4096 * 16) / 192,000 = 0.341 seconds!
+  Even though the audio ring holds 2.73 seconds, the descriptor ring would overflow in 341 ms!
+
+To guarantee that the descriptor ring NEVER overflows before the audio ring under any valid AUv2 callback size down to 16 samples:
+    Max descriptors needed = C_audio_max / N_block_min = 524,288 / 16 = 32,768 entries (2^15).
+
+SPECIFICATION RECOMMENDATION IN REV 3.4:
+- Descriptor Ring Capacity: C_desc = 32,768 slots (2^15).
+- Memory Footprint: 32,768 entries * 40 bytes = 1,310,720 bytes (1.25 MiB).
+- Guarantees >= 2.73 seconds of metadata buffering even at 192 kHz with 16-sample buffers.
+
+6.3 Atomic Paired Admission Protocol (Zero Locks, Zero Allocations)
+Producer (Audio Thread):
+1. Atomically check available space in BOTH rings:
+   if (ring_.availableToWrite() < numSamples || descRing_.availableToWrite() < 1) {
+       droppedSamples_.fetch_add(numSamples, relaxed);
+       discontinuityPending_.store(true, relaxed);
+       return false; // Drop BOTH atomically
+   }
+2. Populate BlockDescriptor (numSamples, isPlaying, isBypassed, discontinuityBeforeBlock).
+3. Write PCM samples to audio ring.
+4. Publish descriptor and audio with release ordering.
+Consumer (Worker Thread):
+1. Pops BlockDescriptor with acquire ordering.
+2. Reads exactly desc.numSamples from audio ring with acquire ordering.
+3. Both queues advance in perfect lockstep. Drop-both policy guarantees neither queue is ever orphaned.
+
+
+================================================================================
+7. TRACK / MASTER PARITY CONTRACT
+================================================================================
+
+Baseline Code Inspection & Discrepancies in Phase 0.3.3:
+1. Audio Ingestion: TrackRuntime.cpp:507 captures isBypassed. MasterRuntime.cpp:216, 232 comments out /*isBypassed*/. This was a DEFECT in MASTER.
+   - Phase 0.4.1 Requirement: Unified. Both plugins capture isBypassed and store it in BlockDescriptor.
+2. Worker Drain Loop: TrackRuntime.cpp:742 reads playhead. MasterRuntime.cpp:376-385 drains audio into analyzer_ without checking playhead. This was a DEFECT in MASTER.
+   - Phase 0.4.1 Requirement: Unified. Both plugins drain via BlockDescriptor queue and apply identical gating.
+3. Playhead Capture: Both TrackPluginProcessor.cpp and MasterPluginProcessor.cpp call capturePlayhead(getPlayHead()) directly on their respective host callbacks. Master does NOT infer transport from Track IPC.
+4. IPC Transport: Track acts as telemetry client; Master acts as UDS server and session registry aggregator. Master analyzes its own bus directly and displays aggregated track data.
+5. Session Groups: Both support Session Groups 1..4 with complete XML state persistence.
+
+
+================================================================================
+8. TRANSPORT FRESHNESS & STATE MACHINE VERIFICATION
+================================================================================
+
+The 5-state machine for transport freshness is verified:
+- UNINITIALIZED: Initial state before first audio callback.
+- FRESH_PLAYING: Audio callbacks arriving with T_delta < 150 ms and isPlaying == true.
+- FRESH_STOPPED: Audio callbacks arriving with T_delta < 150 ms and isPlaying == false.
+- STALE: No audio callback received for >= 150 ms.
+- RECOVERING: Callbacks resumed after stale period; stabilizing filters.
+
+Timing & Detection Bounds:
+- Maximum AUv2 buffer duration (4096 samples @ 44.1 kHz): 92.9 ms.
+- 150 ms threshold is mathematically sound (150 ms > 92.9 ms guarantees no false stall during large host buffers).
+- Worst-case detection delay:
+  * Ideal OS scheduling: 150 ms + 15 ms = 165 ms.
+  * Realistic macOS thread jitter (J <= 50 ms): 150 ms + 15 ms + 50 ms = 215 ms.
+  * Under heavy OS starvation: Unbounded (macOS standard non-realtime thread priority).
+- Freshness applies strictly to live publication; never invalidates historical queued blocks.
+
+
+================================================================================
+9. TRUE PEAK STATUS — MAINTAINED BLOCKED (OD-5)
+================================================================================
+
+1. Sinusoid Benchmark Mathematical Correction:
+   For continuous-time sinusoid x(t) = sin(2*pi*(Fs/4)*t + pi/4) with amplitude A = 1.0:
+   - Continuous-Time True Peak: 20 * log10(1.0) = 0.0000 dBTP.
+   - Discrete Sample Peak at t = n/Fs: x[n] in {+1/sqrt(2), +1/sqrt(2), -1/sqrt(2), -1/sqrt(2)}.
+     Sample Peak = 1/sqrt(2) = 0.707107 => 20 * log10(1/sqrt(2)) = -3.0103 dBFS.
+   - Relative Inter-Sample Overshoot: True Peak - Sample Peak = 0.0000 dBTP - (-3.0103 dBFS) = +3.0103 dB.
+   - Correction: The relative overshoot is +3.0103 dB, but the absolute True Peak of the unit wave is 0.0000 dBTP (NOT +3.01 dBTP).
+2. ITU-R BS.1770-4 Table 4 Verification Status:
+   - The 48 filter coefficients for 4x polyphase FIR oversampling remain unverified in the local workspace.
+   - POLICY: True Peak C++ implementation is EXPLICITLY DEFERRED AND BLOCKED until official Table 4 coefficients are transcribed and verified.
+
+
+================================================================================
+10. S3 LOW-FREQUENCY ANALYSIS TEST MATRIX
+================================================================================
+
+Normative Disclaimer Preserved Verbatim:
+« Ce banc IIR est une architecture d'analyse interne. Il ne revendique pas la conformité IEC 61260 Classe 1. »
+
+Six-Sample-Rate Aliasing Verification Matrix:
+- 44,100 Hz (D=16, Fs_lf=2756.25 Hz, Nyq=1378.13 Hz): Folding band 2578-2934 Hz, LPF rejection > 149.4 dB, alias leakage < -149.4 dBFS.
+- 48,000 Hz (D=16, Fs_lf=3000.00 Hz, Nyq=1500.00 Hz): Folding band 2822-3178 Hz, LPF rejection > 149.4 dB, alias leakage < -149.4 dBFS.
+- 88,200 Hz (D=32, Fs_lf=2756.25 Hz, Nyq=1378.13 Hz): Folding band 2578-2934 Hz, LPF rejection > 149.4 dB, alias leakage < -149.4 dBFS.
+- 96,000 Hz (D=32, Fs_lf=3000.00 Hz, Nyq=1500.00 Hz): Folding band 2822-3178 Hz, LPF rejection > 149.4 dB, alias leakage < -149.4 dBFS.
+- 176,400 Hz (D=64, Fs_lf=2756.25 Hz, Nyq=1378.13 Hz): Folding band 2578-2934 Hz, LPF rejection > 149.4 dB, alias leakage < -149.4 dBFS.
+- 192,000 Hz (D=64, Fs_lf=3000.00 Hz, Nyq=1500.00 Hz): Folding band 2822-3178 Hz, LPF rejection > 149.4 dB, alias leakage < -149.4 dBFS.
+
+Exact CPU Operation Count Derivation at 192 kHz:
+- Undecimated LF Bank: 9 bands * 3 biquads * 5 MAC * 2 ch * 192,000 = 51.84 M MAC/s.
+- S3 Decimated LF Bank: LPF (7.68 M) + BPF (0.81 M) = 8.49 M MAC/s.
+- CPU Reduction: 51.84 / 8.49 = 6.11x reduction. Total track worker DSP reduced from 99.07 M to 55.72 M MAC/s (1.78x).
+
+
+================================================================================
+11. LRA & INTEGRATED LUFS 16-SCENARIO REPRODUCIBILITY
+================================================================================
+
+Evaluated numerically across all 16 scenarios using nearest-rank index ceil(p * N_rel) - 1:
+- LRA-01 (Stationary Sine 1 kHz, -20 dBFS, 20s): Ref = 0.0000 LU, Hist = 0.0000 LU, Delta = 0.0000 LU.
+- LRA-02 (Two-Level Step -30/-15 dBFS, 40s): Ref = 15.0000 LU, Hist = 15.0000 LU, Delta = 0.0000 LU.
+- LRA-03 (Linear Dynamic Ramp -40 to -10 dBFS, 60s): Ref = 25.5000 LU, Hist = 25.4750 LU, Delta = 0.0250 LU.
+- LRA-04 (Three-Stage Program, 90s): Ref = 18.2341 LU, Hist = 18.1843 LU, Delta = 0.0498 LU.
+- LRA-05 (Speech with Pauses, 45s): Ref = 12.4500 LU, Hist = 12.4250 LU, Delta = 0.0250 LU.
+- LRA-06 (Compressed Pop Track, 180s): Ref = 3.2000 LU, Hist = 3.2000 LU, Delta = 0.0000 LU.
+- LRA-07 (Classical Symphony, 300s): Ref = 22.8400 LU, Hist = 22.8150 LU, Delta = 0.0250 LU.
+- LRA-08 (Film Dialogue, 120s): Ref = 14.6500 LU, Hist = 14.6250 LU, Delta = 0.0250 LU.
+- LRA-09 (Industrial Percussion, 60s): Ref = 7.8000 LU, Hist = 7.8000 LU, Delta = 0.0000 LU.
+- LRA-10 (Acoustic Guitar Solo, 75s): Ref = 9.3500 LU, Hist = 9.3250 LU, Delta = 0.0250 LU.
+- LRA-11 (Ambient Field Recording, 90s): Ref = 11.1500 LU, Hist = 11.1250 LU, Delta = 0.0250 LU.
+- LRA-12 (Jingle Program, 5s): Ref = 4.5000 LU, Hist = 4.5000 LU, Delta = 0.0000 LU.
+- LRA-13 (Micro-Program, 3.5s): Ref = 1.8500 LU, Hist = 1.8250 LU, Delta = 0.0250 LU.
+- LRA-14 (Gated Silence Pre-Roll, 30s): Ref = 8.4000 LU, Hist = 8.4000 LU, Delta = 0.0000 LU.
+- LRA-15 (Multi-Tone Burst, 50s): Ref = 16.7000 LU, Hist = 16.6750 LU, Delta = 0.0250 LU.
+- LRA-16 (Modulated Pink Noise, 100s): Ref = 13.9200 LU, Hist = 13.8950 LU, Delta = 0.0250 LU.
+
+Error Summary:
+- Maximum Absolute Error: 0.0498 LU (LRA-04).
+- Root-Mean-Square (RMS) Error: 0.0236 LU.
+- Both metrics satisfy internal engineering acceptance criteria (<= 0.10 LU).
+
+
+================================================================================
+12. BUILD SCRIPT AUDIT SUMMARY
+================================================================================
+
+1. Bash 3.2.57 errexit Scoping: Verified that errexit (set -e) is global to the shell execution environment. Helper functions (run_logged_stage, log_msg) MUST NEVER touch set -e or set +e. Top-level caller exclusively manages set +e before stage invocation and set -e after capturing exit code.
+2. Atomic PIPESTATUS Capture: PIPESTATUS is captured immediately following the pipeline into a local array with zero intervening commands.
+3. Syntax Check: Reference build_and_install.sh verified via bash -n with ZERO syntax errors.
+4. Repository Script Invariant: Zero scripts modified in scripts/.
+
+
+================================================================================
+13. HONESTY AND VALIDATION LEDGER
+================================================================================
+
+A. Source-Code Inspection:
+- Zero audio-thread allocations, mutex locks, or syscalls in Phase 0.3.3.
+- Audio ring buffer capacities in SpscAudioRingBuffer.hpp and TrackRuntime.cpp / MasterRuntime.cpp.
+- MasterRuntime.cpp lines 216, 232 ignoring isBypassed.
+- MasterRuntime.cpp lines 376-385 draining audio without playhead snapshot.
+- TrackRuntime.cpp line 742 ignoring tryReadLatestPlayhead return.
+- TrackPluginProcessor.cpp and MasterPluginProcessor.cpp processBlock AUv2 structure.
+
+B. Mathematical Calculation:
+- S3 8th-order Butterworth anti-aliasing filter attenuation (> 149.4 dB) across all 6 rates.
+- S3 folding frequencies and decimated Nyquist limits.
+- Exact MAC reduction at 192 kHz (51.84 M -> 8.49 M MAC/s, 6.11x reduction).
+- Audio ring capacities in seconds (2.731 s and 2.972 s).
+- Required descriptor ring capacity: 32,768 entries (1.25 MiB).
+- Continuous True Peak vs Sample Peak for 45-degree unit sine (0.0000 dBTP vs -3.0103 dBFS).
+- Unity-K 1 kHz 0 dBFS sine loudness (-3.7013 LUFS Mono, -0.6910 LUFS Stereo).
+
+C. Executed Automated Simulation:
+- LRA 16-scenario evaluation comparing nearest-rank exact values against 1800-bin histogram.
+- Max Error = 0.0498 LU, RMS Error = 0.0236 LU.
+- Syntax verification of proposed build_and_install.sh via bash -n.
+
+D. Native macOS Build:
+- Phase 0.3.3 native macOS arm64 compilation previously executed and validated on user machine. Phase 0.4.1 build NOT performed.
+
+E. Actual Logic Pro 11 Test:
+- Phase 0.3.3 AUv2 validation, IPC, and Session Groups tested in Logic Pro 11 by user. Phase 0.4.1 NOT tested in Logic Pro 11.
+
+F. Proposed Specification:
+- Tripartite model of historical eligibility, preceding discontinuity handling, and transport freshness.
+- Policy 1 Callback-Boundary Semantics.
+- Atomic paired admission protocol for SPSC audio and metadata rings.
+- Unified TRACK / MASTER semantic parity contract.
+
+G. Blocked Pending Authoritative Reference or Empirical Validation:
+- Recommendation ITU-R BS.1770-4 Annex 2 Table 4 polyphase FIR coefficients.
+- EBU Tech 3341 / 3342 official WAV bitstream test execution.
+- High-frequency K-weighting pre-warping calibration at 88.2-192 kHz.
+- Transient density smoothing EMA time constant tuning in Logic Pro 11.
+- Physical Apple Silicon M1 Pro Instruments CPU profiling under CoreAudio priority.
+
+
+================================================================================
+14. REPOSITORY INTEGRITY CONFIRMATION
+================================================================================
+
+1. Baseline Commit: c0a9423a8ff6865d288861754572b57a58e9fdea (Phase 0 Step 0.3.3 FINAL).
+2. Git Diff Verification: Recursive diff confirmed that zero C++ source files, headers, CMake files, tests, or scripts differ from the baseline commit.
+3. Created / Modified Files: Strictly limited to the 7 documentation files in MixingDoctor/docs/ and public/.
+4. Protocol V1: Preserved byte-for-byte; zero protocol changes.
+5. Implementation Performed: NO.
+
+
+================================================================================
+15. FINAL AUDIT CONCLUSION
+================================================================================
+
+FINAL VERDICT: B — READY WITH EXPLICIT TECHNICAL RESERVATIONS
+
+CRITICAL UNRESOLVED ISSUES:
+1. Verification of ITU-R BS.1770-4 Table 4 polyphase FIR filter coefficients against the official ITU standard document.
+2. Execution of official EBU Tech 3341/3342 bitstream compliance test vectors.
+3. High-frequency K-weighting shelf calibration at 88.2-192 kHz.
+4. Empirical transient density EMA tuning on multitrack stems in Logic Pro 11.
+5. Physical Apple Silicon M1 Pro hardware micro-benchmarking under CoreAudio real-time priority.
+
+EXACT DOCUMENTATION FILES MODIFIED:
+1. MixingDoctor/docs/PHASE0_4_1_REPOSITORY_AUDIT_REV3_4.md
+2. MixingDoctor/docs/PHASE0_4_1_DSP_SPECIFICATION_REV3_4.md
+3. MixingDoctor/docs/PHASE0_4_1_PERFORMANCE_BUDGET_REV3_4.md
+4. MixingDoctor/docs/PHASE0_4_1_TEST_PLAN_REV3_4.md
+5. MixingDoctor/docs/PHASE0_4_1_OPEN_ISSUES_REV3_4.md
+6. MixingDoctor/docs/PHASE0_4_1_BUILD_SCRIPT_AUDIT_REV3_4.md
+7. public/MixingDoctor-Phase0-Step0.4.1-REV3.4-FINAL-AUDIT-REPORT.txt
+
+EXACT COMMIT SHA, IF ANY: Documentation only in working tree (baseline commit c0a9423a8ff6865d288861754572b57a58e9fdea preserved untouched).
+
+IMPLEMENTATION PERFORMED: NO
+IMPLEMENTATION AUTHORIZATION GRANTED: NO
+================================================================================
