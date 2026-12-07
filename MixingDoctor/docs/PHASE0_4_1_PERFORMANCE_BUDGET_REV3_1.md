@@ -11,12 +11,20 @@ Each quantity below is strictly classified as:
 
 ---
 
-## 1. Audio Thread Budget (Real-Time Callback) **(A) Mathematically Calculated**
+## 1. Audio Thread Budget & Real-Time Safety Audit **(Verified by Source Inspection)**
 
-- Additional instructions vs Phase 0.3.3: **0** (with Option A; Option B would replace 6 `STLR` stores by 1 `SWPALB` + 32 B copy).
-- Heap allocations: **0 bytes**.
-- Mutex locks / syscalls: **0**.
-- Added latency: **0 samples** (`setLatencySamples(0)`).
+Inspected baseline audio paths: `TrackPluginProcessor::processBlock` / `processBlockBypassed`, `MasterPluginProcessor::processBlock` / `processBlockBypassed`, `capturePlayhead`, `TrackRuntime::tapAudio*`, `MasterRuntime::tapAudio*`, `SpscAudioRingBuffer::pushBlock`.
+- Additional instructions vs Phase 0.3.3: **0** (with Playhead Option A; Option B replaces 6 `STLR` stores by 1 `SWPALB` + 32 B copy).
+- Added latency: **0 samples** (`setLatencySamples(0)` verified in both processors).
+- **8-Item Audio-Thread Prohibition Check (Baseline Source Inspection):**
+  1. Heap allocations (`new`/`malloc`/`vector::resize`): **NONE**.
+  2. Mutex locking (`std::mutex`/`lock_guard`): **NONE** (lock-free `audioGate_` bitmask + atomic SPSC indices).
+  3. IPC (`sendPacket`/UDS sockets): **NONE** (worker thread only).
+  4. Filesystem operations: **NONE**.
+  5. Logging (`std::cout`/file I/O): **NONE**.
+  6. Network operations: **NONE**.
+  7. AI inference: **NONE**.
+  8. Unbounded loops: **NONE** (`tapAudioDouble` loops strictly in bounded `512`-frame chunks over caller `numSamples`, `O(numSamples)`).
 
 ---
 
@@ -62,7 +70,12 @@ Each quantity below is strictly classified as:
 
 ---
 
-## 4. Theoretical Estimates **(B)** & Empirical Plan **(C — NOT EXECUTED)**
+## 4. Theoretical Estimates **(B)** & Future Apple Silicon Benchmark Protocol **(C — NOT EXECUTED)**
 
-- **Theoretical CPU Load `(B)`:** Assuming ~`3–5 GMAC/s` scalar per Apple Silicon M1 Pro P-core, 64 stereo tracks represent ~`18%–29%` of 1 core @ `48 kHz` (`0.87 GMAC/s`) and ~`75%–120%` of 1 core equivalent (~`10%–18%` total multi-core CPU) @ `192 kHz` (`3.57 GMAC/s`). Cache behavior, `log10`/`ln` transcendentals, and thread scheduling are **not** captured in MAC counts.
-- **Empirical Benchmarks `(C)` — NOT EXECUTED:** Real measurements across `1, 16, 32, 64` tracks at `48/96/192 kHz` on the user's Apple Silicon M1 Pro in Logic Pro 11 remain mandatory post-implementation.
+- **Theoretical CPU Load `(B)`:** Assuming ~`3–5 GMAC/s` scalar per Apple Silicon M1 Pro P-core, 64 stereo tracks represent ~`18%–29%` of 1 core @ `48 kHz` (`0.87 GMAC/s`) and ~`75%–120%` of 1 core equivalent (~`10%–18%` total multi-core CPU) @ `192 kHz` (`3.57 GMAC/s`). Cache behavior, `log10`/`ln` transcendentals, STFT worker wakeups, and Logic Pro 11 host overhead are **not** captured in MAC counts.
+- **Explicit Disclaimer:** **Neither 64 TRACK instances nor `192 kHz` Phase 0.4.1 DSP performance has been validated or measured yet.**
+- **Mandatory Post-Implementation M1 Pro Benchmark Protocol (NOT YET EXECUTED):**
+  1. Target hardware/host: User's **Apple Silicon M1 Pro**, macOS, **Logic Pro 11**, Release `arm64` AUv2 builds (`aufx Mdtr MxDr` + `aufx Mdms MxDr`).
+  2. Sample-rate sweep across all 6 supported rates: `44.1, 48, 88.2, 96, 176.4, 192 kHz` (at `128` and `64` sample host buffers, plus `32` sample buffer stress check).
+  3. Instance scaling: `1`, `16`, `32`, and up to `64` `TRACK` instances + `1` `MASTER` instance (multi-track continuous 60 s playback).
+  4. Metrics captured: Logic Pro CPU/HD meter, `powermetrics` / Activity Monitor per-process CPU% & RSS RAM, SPSC `droppedAudioSamples == 0`, UI smoothness (`~15 Hz`), and Playhead Option A contention rate (`retry == 4` counter). If `192 kHz × 64 tracks` shows worker contention or drop risk, document safe channel/rate ceiling or evaluate `OD-5`/Option B escalation separately.

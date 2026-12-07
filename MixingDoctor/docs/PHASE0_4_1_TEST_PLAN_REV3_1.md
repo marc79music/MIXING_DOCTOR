@@ -14,7 +14,7 @@ Builds on `PHASE0_4_1_TEST_PLAN_REV3.md` (`T01..T27`) and adds the mandatory Rev
 |---|---|---|---|---|---|
 | `T18a` | `4` consecutive read failures within `150 ms` | Lock/stall mock seqlock `odd` sequence for 1 tick (`<= 4` attempts) after prior `Valid` (`isPlaying = true`) | Enters `ContendedGrace`, preserves `lastValidPlayhead_.isPlaying = true` | `0` spurious `isPlaying = false` freezes of `I`/`LRA` | `[calcul]` |
 | `T18b` | Startup before first block (`Unknown`) & TTL Expiry (`> 150 ms`) | (a) Drain tick before first `pushBlock`; (b) `Valid` (`isPlaying = true`), then seqlock stays busy/audio stops for `> 150 ms` | (a) `Unknown` (`isPlaying = false`); (b) transitions to `Expired` at `> 150 ms` | `I`/`LRA` halt at `150 ms` without resetting prior totals | `[calcul]` |
-| `T18c` | Transport Stop / Start & Seek / Discontinuity | `isPlaying: true -> false -> true`, `dawTimeSec` backward jump (`-5.0 s`), and `droppedAudioSamples` delta `> 0` | Stop freezes `I`/`LRA` & flushes partial `100ms`/`400ms`/`3s` slots; discontinuity/seek resets TP FIR & partial windows; preserves `I`/`LRA` | Zero tail bleed across pause/seek/drop | `[calcul]` |
+| `T18c` | Transport Stop/Start, Loop, Seek, Discontinuity & **Bypass/Reactivation** | `isPlaying: true -> false -> true`, `dawTimeSec` backward jump (`-5.0 s` seek / loop wrap), `droppedAudioSamples` delta `> 0`, and `processBlockBypassed` (`isBypassed = true -> false`) on BOTH `TrackRuntime` & `MasterRuntime` | Stop/Bypass freezes `I`/`LRA` & flushes partial `100ms`/`400ms`/`3s` slots while keeping `M`/`S` live on audio flow; discontinuity/loop/seek resets TP FIR & partial windows; un-bypass resumes clean accumulation | Zero tail/bypass bleed; `MasterRuntime` obeys `OD-2` | `[calcul]` |
 | `T18d` | Project Change, Sample Rate Change & `reset()` | Re-`prepare(96000)` / `release()` / new instance | Resets `lastValidPlayhead_ = {}`, `state = Unknown`, all DSP/histograms cleared | `0` cross-project / cross-rate state leakage | `[calcul]` |
 | `T18e` | `TrackRuntime` & `MasterRuntime` TSan Contention Stress | Audio producer hammering `pushBlock` (`32` samples @ `192 kHz`) while worker drains (`OD-1` + `OD-2`) under `-fsanitize=thread` | Both `TrackRuntime` & `MasterRuntime` obey Option A; `0` TSan races; `0` false pauses | Passes cleanly under TSan `-O2`/`-O3` | `[expérimentation]` |
 
@@ -48,12 +48,13 @@ Builds on `PHASE0_4_1_TEST_PLAN_REV3.md` (`T01..T27`) and adds the mandatory Rev
 
 ---
 
-## 3. Point Critique C & D — S3 Filter Bank & True Peak Table 4 Verification Matrix
+## 3. Point Critique C & D — S3 Anti-Aliasing Matrix & True Peak Table 4 Suite
 
-| ID | Test Scope | Rates | Pass Criterion | Status |
-|---|---|---|---|---|
-| `T24a` | **S3 LPF (`8th-order @ 300 Hz`)** across `D in {16, 32, 64}` | All 6 (`44.1..192k`) | Magnitude matches table (`25.12 Hz`: `0.000 dB`, `158.5 Hz`: `-0.00016 dB`, `177.8 Hz`: `-0.00101 dB`, `300 Hz`: `-3.010 dB`, `1200 Hz`: `<= -96.3 dB`) within `±0.02 dB` / `±0.5 dB` | **NOT EXECUTED** |
-| `T24b` | **S3 9 Bandpass (`6th-order`, `25..160 Hz`)** at `2756.25 & 3000 Hz` | All 6 | `fc`: `0.000 ± 0.02 dB`; `f1/f2`: `-3.01 ± 0.03 dB`; `±1/3 oct`: `-18.30 ± 0.25 dB`; `±1 oct`: `-48.78 ± 0.6 dB`; white noise ENBW `+0.20 ± 0.03 dB` | **NOT EXECUTED** |
-| `T05–T08` | **True Peak Table 4 9-Point Control + Vectors** | All 6 | Verbatim Table 4 48 values verified; branch DC sums `1.0 ± 1e-6`; `TruePeak >= SamplePeak`; $F_s/4, 45^\circ$ `+3.01 ± 0.15 dBTP`; `flushTail(12)` edge check; drop-reset zeroing; official ITU/EBU True Peak vectors pass | **NOT EXECUTED** |
+| ID | Test Scope | Rates | Input / Protocol | Pass Criterion | Status |
+|---|---|---|---|---|---|
+| `T24a` | **S3 LPF (`8th-order @ 300 Hz`)** across `D in {16, 32, 64}` | All 6 (`44.1..192k`) | Swept & fixed tones in passband `[25, 160] Hz`, transition `300 Hz`, and `1200 Hz` | `25.12 Hz`: `0.000 dB`, `158.5 Hz`: `-0.00016 dB`, `177.8 Hz`: `-0.00101 dB`, `300 Hz`: `-3.010 dB`, `1200 Hz`: `<= -96.3 dB` (`±0.5 dB`) | **NOT EXECUTED** |
+| `T24b` | **S3 9 Bandpass (`6th-order`, `25..160 Hz`)** at `2756.25 & 3000 Hz` | All 6 | Swept & steady tones across `fc`, `f1/f2`, `±1/3 oct`, `±1 oct`, plus white noise ENBW | `fc`: `0.000 ± 0.02 dB`; `f1/f2`: `-3.01 ± 0.03 dB`; `±1/3 oct`: `-18.30 ± 0.25 dB`; `±1 oct`: `-48.78 ± 0.6 dB`; ENBW `+0.20 ± 0.03 dB` | **NOT EXECUTED** |
+| `T24c` | **S3 Rigorous Anti-Aliasing** (Correction C) | **All 6 (`44.1..192k`)** | (1) Fixed `0 dBFS` tones at $k \cdot F_{s,\text{lf}} \pm \{22.39, f_c, 177.83\}\text{ Hz}$ for $k=1,2,\dots,\lfloor D/2\rfloor$ (incl. worst-case `2578.42 Hz` / `2822.17 Hz`); (2) Log sweep `500 Hz -> 0.49 Fs`; (3) HPF `> 500 Hz` (`> 140 dB` LF rejection) `0 dBFS` white noise vs undecimated 6th-order BPF ref | Residual aliased energy in **every** band `0..8` **`<= -120.0 dBFS`** (`-149.4..-156.5 dB` expected) across all 6 rates | **NOT EXECUTED** |
+| `T05–T08` | **True Peak Table 4 9-Point Control + 6 Vector Groups** | All 6 | (a) Unit impulse (`flushTail(12)`), (b) DC `+0.5/-1.0`, (c) `997/1000 Hz` sine, (d) near-Nyquist `0.42..0.47 Fs`, (e) $F_s/4, 45^\circ$ inter-sample (`+3.01 dB`), (f) phase-sensitive stereo (`L=-R`, phase offset) + official ITU/EBU True Peak vectors | Official Table 4 48 values transcribed verbatim & checksummed; branch DC `1.0 ± 1e-6`; `TruePeak >= SamplePeak`; inter-sample `+3.01 ± 0.15 dBTP`; drop-reset zeroing; official vectors pass | **NOT EXECUTED** |
 
 *(All remaining tests `T01..T04`, `T09..T17`, `T20..T23`, `T25..T27` from `PHASE0_4_1_TEST_PLAN_REV3.md` remain integral parts of Rev 3.1.)*

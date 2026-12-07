@@ -42,15 +42,15 @@
 
 ### 3.2 Mandatory Pre-Implementation Control Procedure for BS.1770-4 Table 4
 Before any unit test passes or compliance is claimed, execute this 9-point verification checklist:
-1. **Official Normative Source:** Extract the 48 coefficients directly from **Recommendation ITU-R BS.1770-4 (10/2015), Annex 2, Section 2, Table 4** (*"Coefficients for the 48-tap 4-times oversampling polyphase FIR filter"*).
-2. **Exact Transcription & Cross-Check:** Verify all 48 decimal literals against the ITU PDF (never hand-derived or approximated) and lock a compile-time `constexpr std::array<std::array<double, 12>, 4>` with a SHA-256 / numerical sum verification test.
+1. **Official Normative Source & Verification Status (`[UNVERIFIED — NOT YET TRANSCRIBED]`):** Extract the 48 coefficients directly from **Recommendation ITU-R BS.1770-4 (10/2015), Annex 2, Section 2, Table 4** (*"Coefficients for the 48-tap 4-times oversampling polyphase FIR filter"*). Because the official ITU PDF table has **not** yet been transcribed into the workspace, **all 48 Table 4 numeric values remain UNVERIFIED and MUST NEVER be invented or guessed**.
+2. **Exact Transcription & Cross-Check:** Verify all 48 decimal literals verbatim against the official ITU PDF and lock a compile-time `constexpr std::array<std::array<double, 12>, 4>` with a numeric checksum and branch-sum test.
 3. **48-Value Sum & Branch Unity Check:** Verify each of the 4 polyphase branches $p \in \{0, 1, 2, 3\}$ satisfies $\sum_{k=0}^{11} h_p[k] = 1.0 \pm 10^{-6}$ (DC gain unity).
 4. **Prototype Order & Polyphase Split:** Verify exact indexing convention between 48-tap prototype $H[n]$ ($n=0\dots 47$) and branches $h_p[k] = H[4k + p]$ (matched to input delay-line direction $x[n - k]$ so convolution reads chronologically without reversal error).
 5. **Group Delay Check:** Verify impulse response delay of the 48-tap filter (`23.5` oversampled samples = `5.875` input samples if half-sample symmetric, or exact Table 4 layout peak position) — **do NOT assume Phase 0 equals `[0,...,1,...,0]`**.
 6. **Initial Conditions:** Delay buffer (`24` `double` per channel for wrap-free reads) initialized to `0.0` in `prepare()` and `reset()`.
 7. **Boundary & Startup Samples:** Document expected Gibbs overshoot ($\approx +0.8\text{..}+1.5\text{ dBTP}$) when a unit step starts from zero-padded history; support an explicit offline `flushTail(12 zeros)` helper for finite-length test vectors so final-edge peaks are not truncated.
 8. **Discontinuity & Reset Behavior:** On `droppedAudioSamples` delta $> 0$, seek, or `reset()`, zero FIR delay lines cleanly before processing post-discontinuity samples so step edges across missing audio do not fabricate transient spikes.
-9. **Reference Vector Suite:** Pass quarter-rate $45^\circ$ (`44.1..192 kHz`), fractional-phase frequency sweep ($0.05 F_s \dots 0.45 F_s$), and official **ITU-R BS.1770-4 / EBU Tech 3341 True Peak vectors** (`1770-4_peak_*`, `seq-3341-15..23` True Peak levels).
+9. **Reference Vector Suite (6 Mandatory Categories):** Pass (a) unit **impulse**, (b) **DC** (`+0.5`, `-1.0`), (c) **mid-band sine waves** (`997 Hz`, `1 kHz`), (d) **near-Nyquist sine** (`0.42 F_s .. 0.47 F_s`), (e) **inter-sample peak cases** ($F_s/4, 45^\circ$ `+3.01 dB` overshoot at all 6 rates), (f) **phase-sensitive stereo signals** (L/R arbitrary fractional phase offsets, anti-phase `L=-R`), and official **ITU-R BS.1770-4 / EBU Tech 3341 True Peak reference vectors**.
 
 ---
 
@@ -202,3 +202,29 @@ Finally divide $b_{0,0}, b_{2,0}$ of section $S_0$ by $|H(e^{j 2\pi f_c / F_{s,\
 - `m=-10 (100.00 Hz)`: `S0 b0=-b2=2.563468176637e-2, a1=-1.898303665288, a2=0.9487306364673`; `S1 b0=-b2=2.606228304452e-2, a1=-1.934648953996, a2=0.9765560989124`; `S2 b0=-b2=2.586001580450e-2, a1=-1.909308588163, a2=0.9715419232861`
 - `m=-9 (125.89 Hz)`: `S0 b0=-b2=3.206354698401e-2, a1=-1.856669268395, a2=0.9358729060320`; `S1 b0=-b2=3.276079459868e-2, a1=-1.904466585823, a2=0.9705474681488`; `S2 b0=-b2=3.238626193535e-2, a1=-1.866370264999, a2=0.9643432965139`
 - `m=-8 (158.49 Hz)`: `S0 b0=-b2=4.004147725868e-2, a1=-1.795895595963, a2=0.9199170454826`; `S1 b0=-b2=4.118598868164e-2, a1=-1.859015185231, a2=0.9630070744621`; `S2 b0=-b2=4.048493687049e-2, a1=-1.801571917090, a2=0.9553933726686`
+
+### 6.4 Rigorous S3 Anti-Aliasing Protocol & Alias-Zone Calculations (Correction C)
+
+1. **Why a `1200 Hz` Single-Tone Check Is Insufficient (`[1. Mathematically established]`):**
+   After decimation by $D \in \{16, 32, 64\}$, $F_{s,\text{lf}} \in \{2756.25, 3000.0\}\text{ Hz}$ gives post-decimation Nyquist $F_{s,\text{lf}}/2 \in \{1378.125, 1500.0\}\text{ Hz}$. Therefore **`1200 Hz` does NOT alias into `[22.39, 177.83] Hz`** — it sits inside the baseband below Nyquist and is merely rejected by the bandpass filters! True aliasing into the 9 LF bands (`[22.39, 177.83] Hz`) originates ONLY from frequencies around integer multiples $k \cdot F_{s,\text{lf}}$ ($k = 1 \dots \lfloor D/2 \rfloor$):
+   $$f_{\text{alias\_zone}}(k, [f_1, f_2]) = k \cdot F_{s,\text{lf}} \pm [22.39,\; 177.83]\text{ Hz}$$
+2. **Exact Calculated Alias Frequencies & 8th-Order LPF Attenuation Across All 6 Sample Rates (`[1. Mathematically established]`):**
+
+| $F_s$ (`Hz`) | $D$ | $F_{s,\text{lf}}$ (`Hz`) | Worst-Case $k=1$ Lower Edge ($F_{s,\text{lf}} - 177.83\text{ Hz}$) | $k=1$ Center ($F_{s,\text{lf}} - f_c$) (`25 Hz` band) | $k=1$ Upper ($F_{s,\text{lf}} + 177.83\text{ Hz}$) | $k=2$ Edge ($2F_{s,\text{lf}} - 177.83\text{ Hz}$) | Broadband White Alias Leakage @ `158.5 Hz` |
+|---|---|---|---|---|---|---|---|
+| `44,100` | `16` | `2,756.25` | `2,578.42 Hz`: **`-150.25 dB`** | `2,731.13 Hz`: **`-154.35 dB`** | `2,934.08 Hz`: **`-159.47 dB`** | `5,334.67 Hz`: **`-203.45 dB`** | **`-150.17 dB`** |
+| `48,000` | `16` | `3,000.00` | `2,822.17 Hz`: **`-156.54 dB`** | `2,974.88 Hz`: **`-160.29 dB`** | `3,177.83 Hz`: **`-165.00 dB`** | `5,822.17 Hz`: **`-209.55 dB`** | **`-156.32 dB`** |
+| `88,200` | `32` | `2,756.25` | `2,578.42 Hz`: **`-149.67 dB`** | `2,731.13 Hz`: **`-153.69 dB`** | `2,934.08 Hz`: **`-158.71 dB`** | `5,334.67 Hz`: **`-200.84 dB`** | **`-149.56 dB`** |
+| `96,000` | `32` | `3,000.00` | `2,822.17 Hz`: **`-155.95 dB`** | `2,974.88 Hz`: **`-159.63 dB`** | `3,177.83 Hz`: **`-164.25 dB`** | `5,822.17 Hz`: **`-206.92 dB`** | **`-155.70 dB`** |
+| `176,400` | `64` | `2,756.25` | `2,578.42 Hz`: **`-149.53 dB`** | `2,731.13 Hz`: **`-153.53 dB`** | `2,934.08 Hz`: **`-158.52 dB`** | `5,334.67 Hz`: **`-200.21 dB`** | **`-149.41 dB`** |
+| `192,000` | `64` | `3,000.00` | `2,822.17 Hz`: **`-155.80 dB`** | `2,974.88 Hz`: **`-159.47 dB`** | `3,177.83 Hz`: **`-164.06 dB`** | `5,822.17 Hz`: **`-206.28 dB`** | **`-155.55 dB`** |
+
+3. **Passband Amplitude & Phase Behavior (`25..160 Hz`):**
+   - Amplitude droop of the LPF across `25.12..158.49 Hz` is $\le 0.00016\text{ dB}$; combined with the 6th-order Butterworth BPF (`0.000 dB` @ $f_c$, `-3.01 dB` @ edges).
+   - **Phase behavior:** Both the 8th-order LPF and 6th-order BPF exhibit nonlinear phase / frequency-dependent group delay ($\tau_{90\%} \approx 121\text{ ms}$ @ `25 Hz` down to $\approx 19\text{ ms}$ @ `158.5 Hz`). By Parseval's theorem, phase nonlinearity preserves steady-state RMS band energy accurately while smearing sub-20 ms impulses across filter decay.
+4. **How to Avoid Confusing Genuine LF Energy with Aliased HF Energy:**
+   - **Stimulus isolation:** Inject strictly HF-only signals (`f_in >= 2000 Hz` fixed tones at $k \cdot F_{s,\text{lf}} \pm \{f_1, f_c, f_2\}$, swept sines `[500 Hz .. 0.49 Fs]`, and broadband white noise **high-pass filtered at `500 Hz` (`> 140 dB` stopband below `180 Hz`)**). Because input energy in `[22, 178] Hz` is `< -140 dBFS`, **any** energy detected in bands `0..8` above `-120 dBFS` is unambiguously aliased HF energy!
+   - **Differential reference check:** Feed the identical HF stimulus through an **undecimated** 6th-order BPF bank running at full $F_s$; genuine bandpass skirt leakage appears equally in both, whereas decimation aliasing appears *only* in the decimated S3 output.
+5. **Pass/Fail Thresholds:**
+   - LPF attenuation at $F_{s,\text{lf}} - 177.83\text{ Hz}$: $\ge 140\text{ dB}$ (`-149.5..-156.5 dB` expected).
+   - Residual aliased energy in **every** LF band `0..8` under `0 dBFS` fixed tones (`k=1, 2, ...`), sweeps (`500 Hz..Fs/2`), and `>500 Hz` white noise across all 6 sample rates: **`<= -120.0 dBFS`** (analyzer floor, clearing with `~29 dB` theoretical safety margin — **no design change to 8th-order LPF `@ 300 Hz` needed**).

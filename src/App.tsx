@@ -136,12 +136,12 @@ export default function App() {
               Download Phase 0.4.1 Rev 3 Summary (.txt)
             </a>
             <a
-              href="/MixingDoctor-Phase0-Step0.4.1-REV3_1-REPORT.txt"
-              download="MixingDoctor-Phase0-Step0.4.1-REV3_1-REPORT.txt"
+              href="/MixingDoctor-Phase0-Step0.4.1-REV3.1-FINAL-AUDIT-REPORT.txt"
+              download="MixingDoctor-Phase0-Step0.4.1-REV3.1-FINAL-AUDIT-REPORT.txt"
               className="inline-flex items-center justify-center gap-2 rounded-lg border border-violet-600/80 bg-violet-950/70 hover:bg-violet-900/70 text-violet-100 font-medium text-sm px-4 py-2.5 transition-colors"
             >
               <FileText className="w-4 h-4" />
-              Download Phase 0.4.1 Rev 3.1 (.txt)
+              Download Phase 0.4.1 Rev 3.1 Audit (.txt)
             </a>
           </div>
         </header>
