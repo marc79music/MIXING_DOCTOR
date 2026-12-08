@@ -1,0 +1,328 @@
+================================================================================
+MIXING DOCTOR — PHASE 0.4.1 REV 3.10 FINAL TECHNICAL AUDIT REPORT
+================================================================================
+Document ID         : MD-PHASE-0.4.1-REPORT-REV3_10
+Revision / Date     : REV 3.10 / 2026-12-08
+Repository          : https://github.com/marc79music/MIXING_DOCTOR (branch: main)
+Baseline Target     : Phase 0 Step 0.3.3 FINAL
+Baseline Archive    : public/MixingDoctor-Phase0-Step0.3.3-FINAL.zip
+Expected Commit Ref : c0a9423a8ff6865d288861754572b57a58e9fdea
+Previous Specs      : Phase 0.4.1 REV 3.7, REV 3.8, REV 3.9 (preserved untouched)
+Authorization Mode  : STRICTLY DOCUMENTATION & AUDIT ONLY — ZERO IMPLEMENTATION
+GitHub Sync Status  : NOT PERFORMED (no git fetch / pull / push / remote ops)
+
+--------------------------------------------------------------------------------
+1. AUDIT SCOPE & MANDATORY AUTHORIZATION BOUNDARIES
+--------------------------------------------------------------------------------
+This audit is strictly documentation-only. Zero C/C++ source/header files,
+CMake files, shell scripts, Protocol V1 structs, plugin processors, existing
+tests, ZIP archives, binaries, builds, installations, or REV 3.7/3.8/3.9 docs
+were created, modified, or executed. Exactly seven REV 3.10 deliverables were
+generated. Where evidence is absent: "NOT VERIFIED — INSUFFICIENT EVIDENCE".
+
+--------------------------------------------------------------------------------
+2. REPOSITORY & GIT PROVENANCE VERIFICATION [EXISTING — SOURCE VERIFIED]
+--------------------------------------------------------------------------------
+* Workspace vs. Baseline ZIP SHA-256 : 64/64 files byte-identical (ZIP SHA-256:
+  3cd464604409ac9b693886fe318cbb8fbcff4d8b01e0bbac2500c2c05e1a417f).
+* Provenance Statement               : 64/64 files match the reference ZIP;
+  commit identity is referenced but not locally verified in this workspace.
+* Local .git Metadata                : Absent (NOT VERIFIED — INSUFFICIENT EVIDENCE
+  via Git). Zero synthetic .git initialization and zero remote sync executed.
+* Host Container Shell               : GNU bash 5.2.15(1)-release
+  (x86_64-pc-linux-gnu); Apple macOS /bin/bash 3.2.57 is NOT present.
+* Prior Audit Deliverables           : 7/7 REV 3.7, 7/7 REV 3.8, 7/7 REV 3.9
+  preserved untouched on disk.
+
+--------------------------------------------------------------------------------
+3. EPISTEMIC CLASSIFICATION LEDGER
+--------------------------------------------------------------------------------
+Tags used exclusively across all 7 REV 3.10 deliverables:
+  [EXISTING — SOURCE VERIFIED]
+  [PROPOSED — NOT IMPLEMENTED]
+  [MATHEMATICALLY DERIVED]
+  [OFFLINE CALCULATION EXECUTED]
+  [NOT EXECUTED]
+  [NOT TESTED]
+  [UNRESOLVED — IMPLEMENTATION BLOCKED]
+Missing-evidence marker: NOT VERIFIED — INSUFFICIENT EVIDENCE.
+
+--------------------------------------------------------------------------------
+4. EXECUTIVE SUMMARY & FINAL AUDIT VERDICT
+--------------------------------------------------------------------------------
+FINAL VERDICT:
+  VERDICT B — CONDITIONALLY ACCEPTABLE WITH EXPLICIT TECHNICAL RESERVATIONS
+
+REV 3.10 resolves all remaining mathematical, real-time clock, dual-ring memory
+model, EBU R128 LRA indexing, S3 precision, dynamic runtime memory disclosure,
+and installer hardening discrepancies identified after REV 3.9. Verdict A
+remains strictly blocked by eight open standards, Darwin RT, empirical trace,
+unquantified RSS/CPU profiling, installer script, and Apple Bash 3.2.57 gates.
+
+--------------------------------------------------------------------------------
+5. PACKED L+iR STFT OPERATION-COUNT RECONCILIATION [MATHEMATICALLY DERIVED]
+--------------------------------------------------------------------------------
+For real signals L[n], R[n] packed as z[n] = L[n] + j*R[n] across N/2 - 1
+positive interior bins k in {1 .. N/2 - 1} (Z[k] = A + jB, Z[N-k] = C + jD):
+  Re(X_L[k]) = 0.5*(A + C),   Im(X_L[k]) = 0.5*(B - D),
+  Re(X_R[k]) = 0.5*(B + D),   Im(X_R[k]) = 0.5*(C - A).
+DC (k=0) and Nyquist (k=N/2) unpack with 0 arithmetic FLOPs.
+* Case A (Explicit Complex Spectra X_L, X_R): 2 adds + 2 subs + 4 muls by 0.5
+  = 8 FLOPs/bin => 8*(N/2 - 1)*fps = 8*Fs*(1 - 2/N) = 1.535625 MFLOP/s
+  (~1.536 MFLOP/s = ~8*Fs) @ 192 kHz, N=8192, 50% overlap.
+  REV 3.9's "4 * Fs = 0.768 MFLOP/s" undercounted explicit complex unpack by 2x.
+* Case B (Algebraically Power-Folded Only): If explicit X_L, X_R are omitted
+  and 0.5^2 = 0.25 is absorbed into per-bin power normalization (norm / 4),
+  unpack drops to 4*(N/2 - 1)*fps = 0.767813 MFLOP/s (~0.768 M = ~4*Fs).
+* Complete 5-Category STFT Comparison @ 192 kHz (Generic 10 FLOP/bfly, 1 MAC-eq = 2 FLOP):
+  - N=2048, 50% (187.5 fps): FFT 21.120 (triv 17.666) + Win 0.768 + Exp 1.535
+    (Fold 0.767) + MagSq 1.152 = 24.574 MFLOP/s Explicit (23.807 M Folded);
+    75% (375.0 fps): 49.148 M Explicit (47.614 M Folded).
+  - N=4096, 50% (93.75 fps): FFT 23.040 (triv 19.585) + Win 0.768 + Exp 1.535
+    (Fold 0.768) + MagSq 1.152 = 26.495 MFLOP/s Explicit (25.727 M Folded);
+    75% (187.5 fps): 52.990 M Explicit (51.455 M Folded).
+  - N=8192, 50% (46.875 fps): FFT 24.960 (triv 21.505) + Win 0.768 + Exp 1.536
+    (Fold 0.768) + MagSq 1.152 = 28.416 MFLOP/s (14.208 M MAC-eq/s) Explicit /
+    27.648 MFLOP/s (13.824 M MAC-eq/s) Folded; Dual-Ch LUT = 51.840 MFLOP/s
+    (25.920 M MAC-eq/s, triv 47.232 M); 75% (93.75 fps): 56.831 M Exp / 55.295 M Fold.
+  - Category 5 (Post-FFT 29 Bands + Flux + Spectral Descriptors): +1.716 MFLOP/s
+    (+0.858 M MAC-eq/s) arithmetic + ~0.193 M sqrt/log calls/s @ 192 kHz.
+  - Baseline 0.3.3 BasicAnalyzer.cpp:31-64 (N=2048, 0%, inline w*=wLen 16 FLOP/bfly):
+    34.416 MFLOP/s (35.184 MFLOP/s including pushSamples RMS @ 192 kHz).
+
+--------------------------------------------------------------------------------
+6. BUILD & INSTALL SCRIPT HARDENING AUDIT [EXISTING — SOURCE VERIFIED]
+--------------------------------------------------------------------------------
+Verified 6 scripts (bash -n rc=0 GNU bash 5.2.15) + tests/test_install_step0_3.sh:
+  build_step0_1.sh (18L), build_step0_2.sh (18L), build_step0_3.sh (45L),
+  install_step0_3.sh (376L, sha256 c73aa152...), uninstall_step0_3.sh (20L),
+  package_zip.sh (30L), tests/test_install_step0_3.sh (335L, [NOT EXECUTED]).
+Concrete hardening defects verified in MixingDoctor/scripts/install_step0_3.sh:
+1. Line 172 (`plutil -convert xml1 -o - "${plist_path}" | grep -q "<key>resourceUsage</key>"`)
+   under `set -euo pipefail` (line 9): Early exit of `grep -q` triggers SIGPIPE (141)
+   in `plutil` when XML plist exceeds pipe buffer; under `pipefail`, even `if ...; then`
+   evaluates status 141 as FALSE, risking false-negative bypass of the check!
+   (Line 158 `file -b ... | grep -q` has the same pattern; <100 B output mitigates.)
+2. Lines 182-264 (`cleanup_and_rollback`): Sets `rollback_failed=1` (lines 210, 215,
+   232, 237) and logs "CRITICAL ERROR" (line 250), yet line 263 executes
+   `exit "${exit_code}"`, masking failed rollback under exit 1 and failing to
+   distinguish a 4th state ("rollback status could not be verified").
+3. Spaces & Bash 3.2.57: Quoted paths handle spaces (`Work Space/Mixing Doctor`),
+   though manifest `while IFS= read -r` (lines 90-109) cannot preserve literal
+   newlines in filenames; empty arrays are avoided; Apple Bash 3.2.57 is [NOT EXECUTED].
+4. Reference wrapper `scripts/build_and_install.sh` does NOT exist in repo
+   ([PROPOSED — NOT IMPLEMENTED]), and `SH-01..SH-08` remain [NOT EXECUTED].
+
+--------------------------------------------------------------------------------
+7. EBU R128 LRA NORMATIVE VS ENGINEERING AUDIT [OFFLINE CALCULATION EXECUTED]
+--------------------------------------------------------------------------------
+* Normative Core (BS.1770-4 + EBU Tech 3341 / Tech 3342 v3.0): 3.0 s sliding
+  blocks (30 x 100 ms sub-blocks, <= 0.1 s step), -70.0 LUFS abs gate,
+  S_ungated - 20.0 LU rel gate, P95 - P10. EBU Tech 3342 informative MATLAB
+  reference (`LoudnessRange.m`) uses `round((N - 1)*p)` (0-based equivalent).
+* MIXING DOCTOR Proposed Choices [PROPOSED — NOT IMPLEMENTED]:
+  1. Proposed Nearest-Rank `ceil(p*N) - 1` matches EBU MATLAB `round((N-1)*p)`
+     identically (0.0000 LU diff) on 14/16 scenarios, but diverges measurably on:
+     - LRA-13 (N_rel = 6)  : 0.8824 LU (NR) vs 0.7059 LU (EBU MATLAB, -0.1765 LU).
+     - LRA-14 (N_rel = 127): 14.5327 LU (NR) vs 14.1699 LU (EBU MATLAB, -0.3628 LU).
+     Alignment to `round((N-1)*p)` should be evaluated before C++ freeze against
+     official `seq-3342-*.wav` vectors ([NOT TESTED]).
+  2. 1,800-bin 0.05 LU histogram ([-70.0, +20.0], 28,800 B), pre-gated S > -70.0,
+     clamps S >= +20.0 LUFS safely into bin 1799 ([+19.95, +20.00]).
+  3. Self-consistent `HistGam`: MaxError = 0.0399 LU (LRA-03), RMSE = 0.0219 LU
+     (Hybrid straddling drops bin 622 -> 0.0899 LU, RMSE = 0.0298 LU).
+  4. 3-Stage Counts: LRA-07 (2971 -> 2971 -> 2000 via Gamma = -34.5101 LUFS),
+     LRA-08 (1171 -> 1171 -> 800), LRA-14 (271 -> 129 -> 127).
+* Normative Integrated LUFS (`LUFS-01..10`, [OFFLINE CALCULATION EXECUTED]):
+  LUFS-01 baseline I = -23.0643 (mixed -24.2206, -25.9245, -28.7681; J_rel=100);
+  LUFS-04 = 0.1077 LU (1024@48k) / 0.1049 LU (1024@44.1k); LUFS-05 = 0.2989 LU
+  (1024@48k) / 0.2897 LU (1024@44.1k); LUFS-09 = 0.9648 LU invariant (3 <= d <= 4797).
+
+--------------------------------------------------------------------------------
+8. AUDIO-THREAD CLOCK & FRESHNESS SEPARATION [UNRESOLVED — IMPLEMENTATION BLOCKED]
+--------------------------------------------------------------------------------
+In `MixingDoctor/plugins/common/MixingDoctorPluginUtils.hpp:16-44`, `capturePlayhead()`
+invokes `steadyNowNs()` -> `std::chrono::steady_clock::now()` on the audio callback.
+C++20 does NOT guarantee `steady_clock::now()` is lock-free or syscall-free, and
+Apple CoreAudio does not certify it as RT-safe. REV 3.10 recommends removing
+`steady_clock::now()` from the audio thread, recording monotonic `sampleOffset` +
+host timestamps (`dawTimeSec`) on audio, assigning worker wall-clock timestamps on
+dequeue, and keeping 4 clocks strictly separate (callback frame offset, worker
+dequeue timestamp, last valid audio observation age, and 150 ms UI TTL).
+
+--------------------------------------------------------------------------------
+9. S3 HYBRID LF SPECTRAL BANK AUDIT [MATHEMATICALLY DERIVED]
+--------------------------------------------------------------------------------
+> Mandatory Verbatim Normative Disclaimer:
+> « Ce banc IIR est une architecture d'analyse interne. Il ne revendique pas la conformité IEC 61260 Classe 1. »
+
+* D in {16, 32, 64} -> Fs_lf in {2756.25, 3000.0} Hz; 8th-order Butterworth LPF
+  (300 Hz, 4 DF2T double biquads/ch) + 9 6th-order Butterworth BPFs (m=-16..-8,
+  exact centers 25.12-158.49 Hz, -3 dB [22.39, 177.83] Hz).
+* Dual Pole Margins: LPF min(1-|p|) = 0.001913 @ 192 kHz (0.008302 @ 44.1k,
+  0.007630 @ 48k, 0.004160 @ 88.2k, 0.003823 @ 96k, 0.002082 @ 176.4k);
+  BPF min(1-|p|) = 0.002729 (0.00273 @ 3000 Hz; 0.002970 @ 2756.25 Hz).
+* IEEE-754 double Necessity: Quantizing 192 kHz LPF to float32 shifts cascaded
+  DC gain (+0.0050/+0.0014/+0.0050/-0.0022 dB) near r=0.998087; double DF2T
+  is mandatory.
+* k=1 Attenuation >= 149.53 dB (176.4k) / >= 155.80 dB (192k); passband droop
+  0.000160 dB @ 158.49 Hz; LF CPU reduction = 51.840 M / 8.490 M = 6.1060x (6.11x).
+* C++ filter execution remains [NOT TESTED].
+
+--------------------------------------------------------------------------------
+10. MEMORY BUDGET: QUANTIFIED VS UNQUANTIFIED RUNTIME FOOTPRINT
+--------------------------------------------------------------------------------
+* Quantified Buffers @ 48 kHz = 2,505,760 B (2.390 MiB; Cat A 1,114,120 +
+  Cat B 1,383,448 + Cat C 8,192); 65x (64+1) = 162,874,400 B (155.33 MiB).
+* Quantified Buffers @ 192 kHz = 5,823,520 B (5.554 MiB; Cat A 4,259,848
+  [EXISTING — SOURCE VERIFIED] + Cat B 1,555,480 [PROPOSED — NOT IMPLEMENTED]
+  + Cat C 8,192 provisional estimate [NOT VERIFIED — INSUFFICIENT EVIDENCE]);
+  65x (64+1) = 378,528,800 B (360.99 MiB).
+* Explicitly Unquantified Runtime & Host Allocations (NOT VERIFIED — INSUFFICIENT
+  EVIDENCE, excluded from 5.554 MiB): `TrackRuntime` (`UdsClient`, `std::string`,
+  `std::deque`, `TrackUiSnapshot`, thread stack), `MasterRuntime` (`UdsServer`
+  socket buffers for <= 64 clients, `SessionRegistry`, `MasterUiSnapshot`,
+  thread stack), JUCE component/UI trees, CoreAudio/AUv2 glue, heap fragmentation.
+
+--------------------------------------------------------------------------------
+11. C++20 DUAL-RING HAPPENS-BEFORE & FAILURE MODES [PROPOSED — NOT IMPLEMENTED]
+--------------------------------------------------------------------------------
+Option A eliminates TrackRuntime.cpp:549-576 / MasterRuntime.cpp:254-281
+kDoubleChunkFrames=512 slicing via atomic admission (`hasAudio && hasDesc`) +
+inline `pushBlockDouble`. C++20 publication chain:
+  PCM write -> audioWritePos_.store(release) -> BlockDescriptor write ->
+  descWritePos_.store(release) synchronizes-with consumer descWritePos_.load(acquire).
+Enforces 7 structural assumptions and mitigates 4 failure modes: relaxed
+reordering, buffer overrun without capacity guard, torn non-atomic descriptor
+read, and concurrent prepare()/reset() (quiesced via `disableAudioGateAndWaitForProducers()`
+plus defensive `audioAvail < desc.numSamples` mismatch reset).
+
+--------------------------------------------------------------------------------
+12. HOST CALLBACK BOUNDARIES & 78-CELL MATRIX [MATHEMATICALLY DERIVED]
+--------------------------------------------------------------------------------
+`prepareToPlay` (`TrackPluginProcessor.cpp:54-59`, `MasterPluginProcessor.cpp:54-59`)
+only sizes `ring_` (`std::max(samplesPerBlock, 64)`); it enforces zero callback
+size floor or ceiling (`NO UNIVERSAL CALLBACK MAXIMUM OR MINIMUM ESTABLISHED`).
+Analytical test endpoints: 1024@44.1k = 23.2200 ms, 4096@44.1k = 92.8798 ms;
+`descRing_` (32,768 slots) sustains >= 2.731 s for N >= 16 @ 192 kHz (0.171 s @ N=1).
+Zero Logic Pro 11 empirical runtime traces exist ([NOT TESTED]).
+
+--------------------------------------------------------------------------------
+13. TRUE PEAK 4x POLYPHASE FIR (`OD-5`) [UNRESOLVED — IMPLEMENTATION BLOCKED]
+--------------------------------------------------------------------------------
+x(t) = sin(2*pi*(Fs/4)*t + pi/4) => 0.0000 dBTP vs -3.0103 dBFS (+3.0103 dB);
+{ +1,+1,-1,-1 } => +3.0103 dBTP. 48-tap 4-phase FIR = 4 branches x 12 taps/phase
+= 48 MAC/input sample/ch = 96 MAC/stereo frame = 18.432 M MAC/s (36.864 MFLOP/s)
+@ 192 kHz (Interp A; legacy 73.728 M Interp B rejected). C++ coding strictly
+blocked pending official ITU-R BS.1770-4 Annex 2 Table 4 double literals.
+
+--------------------------------------------------------------------------------
+14. COMPLETE WORKER DSP PERFORMANCE LEDGER (@ 192 kHz, 0 HIDDEN ROWS)
+--------------------------------------------------------------------------------
+* Fixed Non-STFT 8 Subsystems @ 192 kHz = 14.541 M MAC-eq/s (29.082 MFLOP/s):
+  K-wt (3.840 M) + 100ms Accum (0.384 M) + Post-FFT Bands/Desc (0.858 M arith +
+  ~0.193 M sqrt/log) + S3 LPF (7.680 M) + S3 BPF (0.810 M) + RMS/Peak/Crest
+  (0.768 M) + Stereo sum(L*R) (0.192 M) + LRA Hist (0.009 M).
+* Total Active Worker DSP @ 192 kHz [MATHEMATICALLY DERIVED]:
+  - Dual-Ch LUT (25.920 M)          : 40.461 M MAC-eq/s (80.922 MFLOP/s) [no TP]
+                                      58.893 M MAC-eq/s (117.786 MFLOP/s) [+TP A]
+  - Packed L+iR Explicit (14.208 M) : 28.749 M MAC-eq/s (57.498 MFLOP/s) [no TP]
+                                      47.181 M MAC-eq/s (94.362 MFLOP/s)  [+TP A]
+  - Packed L+iR Folded (13.824 M)   : 28.365 M MAC-eq/s (56.730 MFLOP/s) [no TP]
+                                      46.797 M MAC-eq/s (93.594 MFLOP/s)  [+TP A]
+* Non-MAC checks: 384,000 !std::isfinite checks/s @ 192 kHz; <1,000 M/S index ops/s.
+
+--------------------------------------------------------------------------------
+15. ARCHITECTURAL DECISIONS (`OD-1`..`OD-6`) & PROTOCOL V1 PRESERVATION
+--------------------------------------------------------------------------------
+OD-1 (Option A / descRing_ / steadyNowNs mitigation), OD-2 (Tripartite eligibility,
+Strategy A 9-component policy, Dynamic 1<->2, Master parity), OD-3 (S3 LF bank),
+OD-4 (Protocol V1 Protocol.hpp 16/120/104/112/48/32 B structs untouched; V2 deferred),
+OD-5 (True Peak Interp A blocked on Table 4), OD-6 (LRA EBU vs NR separation).
+
+--------------------------------------------------------------------------------
+16. 5-TIER TEST EVIDENCE CLASSIFICATION & SYSTEM CONSTRAINTS
+--------------------------------------------------------------------------------
+* Tier 1 Existing Repo (`18` files in MixingDoctor/tests/): [EXISTING — SOURCE VERIFIED],
+  [NOT EXECUTED] in REV 3.10 audit.
+* Tier 2 Offline Python (`LUFS-01..10`, `LRA-01..16`, `S3-01..06`, STFT FLOPs,
+  `bash -n`): [OFFLINE CALCULATION EXECUTED].
+* Tier 3 Specified Unexecuted (`DISC-01..12`, `TRANS-01..06`, `TIME-01..06`,
+  `RING-01..09`, C++ S3, `SH-01..08`, official EBU WAVs): [NOT TESTED] / [NOT EXECUTED].
+* Tier 4 Proposed Telemetry (Logic Pro 11 trace, Instruments CPU/RSS): [PROPOSED] / [NOT TESTED].
+* Tier 5 Blocked (`TP-01..04`, `TIME-07` Darwin RT, HF K-wt): [UNRESOLVED — IMPLEMENTATION BLOCKED].
+* Non-Negotiable Constraints Preserved: Monitor-only 0-latency bit-transparent
+  pass-through, zero RT heap/mutex/IPC/file/network/unbounded work, Protocol V1 intact.
+
+--------------------------------------------------------------------------------
+17. EIGHT OPEN TECHNICAL RESERVATIONS BLOCKING VERDICT B -> A
+--------------------------------------------------------------------------------
+1. ITU-R BS.1770-4 Annex 2 Table 4 48 FIR literals missing [UNRESOLVED — IMPLEMENTATION BLOCKED].
+2. Official EBU Tech 3341/3342 WAV execution & LRA index selection unclosed [NOT TESTED].
+3. High-frequency K-weighting (20..40 kHz) calibration open [UNRESOLVED — IMPLEMENTATION BLOCKED].
+4. steadyTimestampNs() audio-thread removal or Darwin RT proof open [UNRESOLVED — IMPLEMENTATION BLOCKED].
+5. Logic Pro 11 empirical callback traces & transient EMA tuning [NOT TESTED].
+6. Apple Silicon arm64 physical CPU / unquantified RSS profiling [UNRESOLVED — IMPLEMENTATION BLOCKED].
+7. install_step0_3.sh:172 (SIGPIPE 141) & :263 (rollback exit masking) hardening open [EXISTING — SOURCE VERIFIED].
+8. Apple macOS /bin/bash 3.2.57 execution of scripts, tests/test_install_step0_3.sh & SH-01..08 [NOT EXECUTED].
+
+--------------------------------------------------------------------------------
+18. AUTHORITATIVE 52-PARAMETER CROSS-DOCUMENT CONSISTENCY MATRIX (REV 3.10)
+--------------------------------------------------------------------------------
+| # | Parameter | Authoritative Reconciled Value (REV 3.10) | Units | Epistemic Tag |
+| 1 | Baseline Upstream Commit Ref | c0a9423a8ff6865d288861754572b57a58e9fdea (referenced, not locally verified); 64/64 ZIP SHA-256 matched | SHA / Hash | [EXISTING — SOURCE VERIFIED] |
+| 2 | Local .git & Provenance Separation | .git absent (NOT VERIFIED — INSUFFICIENT EVIDENCE via Git); 64/64 files match reference ZIP byte-for-byte | Env | [EXISTING — SOURCE VERIFIED] |
+| 3 | Host Shell Environment | Container GNU bash 5.2.15(1)-release (x86_64-pc-linux-gnu); Apple macOS /bin/bash 3.2.57 absent | Shell | [EXISTING — SOURCE VERIFIED] |
+| 4 | Supported Sample Rates | 44100, 48000, 88200, 96000, 176400, 192000 | Hz | [EXISTING — SOURCE VERIFIED] |
+| 5 | Supported Channel Modes | Mono (1), Stereo (2), dynamic Mono <-> Stereo | Channels | [EXISTING — SOURCE VERIFIED] |
+| 6 | Dynamic Mono <-> Stereo Rule | Zero-fill ch1 in SpscAudioRingBuffer; zero ch1 IIR/FIR/STFT delay on 1->2; disable stereo metrics on 1 | Policy | [PROPOSED — NOT IMPLEMENTED] |
+| 7 | Audio Thread Algorithmic Latency | 0 (setLatencySamples(0)) | Samples | [EXISTING — SOURCE VERIFIED] |
+| 8 | Host Callback Size Guarantee | NO UNIVERSAL CALLBACK MAXIMUM OR MINIMUM ESTABLISHED (32..1024 is user I/O menu setting only) | Samples | [EXISTING — SOURCE VERIFIED] |
+| 9 | Mathematical Callback Endpoints | 1024@44.1k = 23.2200 ms; 4096@44.1k = 92.8798 ms (analytical endpoints, not observed traces) | ms | [MATHEMATICALLY DERIVED] |
+| 10 | Logic Pro 11 Callback Traces | Zero Phase 0.4.1 empirical runtime traces collected (NOT VERIFIED — INSUFFICIENT EVIDENCE) | Status | [NOT TESTED] |
+| 11 | Audio Ring Capacity (44.1 / 48 kHz) | 131,072 (2^17; 2.972 s @ 44.1k; 2.731 s @ 48k) | Frames | [EXISTING — SOURCE VERIFIED] |
+| 12 | Audio Ring Capacity (88.2 / 96 kHz) | 262,144 (2^18; 2.972 s @ 88.2k; 2.731 s @ 96k) | Frames | [EXISTING — SOURCE VERIFIED] |
+| 13 | Audio Ring Capacity (176.4 / 192 kHz) | 524,288 (2^19; 2.972 s @ 176.4k; 2.731 s @ 192k) | Frames | [EXISTING — SOURCE VERIFIED] |
+| 14 | Large Buffer Admission Ceiling | N <= audioRing_.capacity() (131,072 / 262,144 / 524,288 rate-scaled); N > capacity() dropped atomically | Frames | [PROPOSED — NOT IMPLEMENTED] |
+| 15 | Descriptor Ring Capacity (descRing_) | 32,768 (2^15; 1,310,720 B = 1.250 MiB; T_desc >= 2.731 s for N >= 16 @ 192k) | Entries | [PROPOSED — NOT IMPLEMENTED] |
+| 16 | BlockDescriptor Struct Size & Layout | 40 (sampleOffset+numSamples+channelCount+flags+dawTimeSec+bpm+steadyTimestampNs) | Bytes | [PROPOSED — NOT IMPLEMENTED] |
+| 17 | steadyTimestampNs RT Safety & Mitigation | std::chrono::steady_clock::now() (MixingDoctorPluginUtils.hpp:16-28) lacks C++/Apple RT guarantee; recommend audio sampleOffset + worker wall-clock assignment | Status | [UNRESOLVED — IMPLEMENTATION BLOCKED] |
+| 18 | Callback Admission Policy | Option A (Atomic whole-callback admission + inline pushBlockDouble; N=0 seqlock/edge latch only) | Policy | [PROPOSED — NOT IMPLEMENTED] |
+| 19 | Overflow & Drop Accounting | Drop-both atomically (droppedSamples, droppedAudioCallbacks, discontinuityPending consumed only on admitted N>0) | Policy | [PROPOSED — NOT IMPLEMENTED] |
+| 20 | C++20 SPSC Ordering & Failure Guards | audioWritePos_(release) sequenced-before descWritePos_(release) synchs-with descWritePos_(acquire); 7 invariants + mismatch reset | Protocol | [PROPOSED — NOT IMPLEMENTED] |
+| 21 | Discontinuity Strategy (Strategy A) | Clear 9 components (K-wt, S3 31 biquads+phase, STFT fillPos=0, TP delay, M/S, partial 100 ms, EMA); keep I/LRA | Strategy | [PROPOSED — NOT IMPLEMENTED] |
+| 22 | Timestamp Freshness Separation | Audio frame offset, worker wall-clock consumption, last valid audio age, and 150 ms UI playhead TTL strictly separated | Policy | [PROPOSED — NOT IMPLEMENTED] |
+| 23 | TRACK / MASTER Semantic Parity | Unified BlockDescriptor gating (isPlaying && !isBypassed && !corrupt); fixes MasterRuntime:216,232,376 | Policy | [PROPOSED — NOT IMPLEMENTED] |
+| 24 | Protocol V1 Compatibility | Protocol.hpp structs (16/120/104/112/48/32 B) preserved untouched; V2 deferred | Protocol | [EXISTING — SOURCE VERIFIED] |
+| 25 | Integrated LUFS Window & Hop | 400 ms (0.4 Fs) / 100 ms (0.1 Fs), left-aligned [j*Lh, j*Lh+Lw), partial <400ms dropped, |J_abs|=0 -> -inf | Time | [MATHEMATICALLY DERIVED] |
+| 26 | LUFS Absolute & Relative Gates | -70.0 LUFS / L_ungated - 10.0 LU (G_L = G_R = 1.0, Mono C=1) | LUFS / LU | [MATHEMATICALLY DERIVED] |
+| 27 | LUFS-01 Mixed Blocks & Baseline I | -24.2206, -25.9245, -28.7681; Gamma_rel=-37.6220; |J_rel|=100; I=-23.0643 | LUFS | [MATHEMATICALLY DERIVED] |
+| 28 | LUFS Boundary Shift Results (LUFS-01..10) | LUFS-04: 0.1077 (48k)/0.1049 (44.1k); LUFS-05: 0.2989 (48k)/0.2897 (44.1k); LUFS-09: 0.9648 (3<=d<=4797) | LU | [OFFLINE CALCULATION EXECUTED] |
+| 29 | LRA Normative Core (EBU Tech 3342 v3.0) | 3.0 s (30 sub-blocks) / <= 0.1 s hop / -70.0 LUFS abs gate / S_ungated - 20.0 LU rel gate / P95 - P10 | Time / LU | [MATHEMATICALLY DERIVED] |
+| 30 | LRA Indexing: EBU MATLAB vs Proposed NR | EBU round((N-1)*p) vs Proposed ceil(p*N)-1: match 14/16, differ on LRA-13 (-0.1765 LU) & LRA-14 (-0.3628 LU) | Index / LU | [OFFLINE CALCULATION EXECUTED] |
+| 31 | LRA Histogram Design & Bounds | 1,800 bins ([-70,+20], 0.05 LU, 28,800 B), pre-gated >-70, >=+20 clamped to bin 1799; HistGam MaxError=0.0399 LU, RMSE=0.0219 | Bins / LU | [OFFLINE CALCULATION EXECUTED] |
+| 32 | LRA 3-Stage Counts (LRA-07/08/14) | LRA-07: N_total=2971, N_abs=2971, N_rel=2000; LRA-08: 1171/1171/800; LRA-14: 271/129/127 | Counts | [OFFLINE CALCULATION EXECUTED] |
+| 33 | True Peak Status & 45-Deg Math (OD-5) | 0.0000 dBTP vs -3.0103 dBFS (+3.0103 dB overshoot); Table 4 48 double literals missing | dBTP / dBFS | [UNRESOLVED — IMPLEMENTATION BLOCKED] |
+| 34 | True Peak Complexity (Interp A vs B) | Interp A (4 phases x 12 taps/phase = 48 MAC/sample/ch): 18.432 M MAC/s (36.864 MFLOP/s @ 192k); legacy Interp B 73.728 M rejected | M MAC/s | [MATHEMATICALLY DERIVED] |
+| 35 | S3 Frequency Span & BPF Bank (OD-3) | 9 bands (m=-16..-8): exact centers 25.12-158.49 Hz (nominal 25-160 Hz); -3 dB span [22.39, 177.83] Hz | Hz | [MATHEMATICALLY DERIVED] |
+| 36 | S3 Decimation & 8th-Order LPF | D in {16,32,64}; Fs_lf in {2756.25, 3000.0} Hz; 8th-ord Butter 300 Hz, droop 0.000160 dB @ 158.49 Hz | Filter / dB | [MATHEMATICALLY DERIVED] |
+| 37 | S3 k=1 Aliasing, Poles & double Precision | k=1 atten >=149.53 dB (176.4k) / >=155.80 dB (192k); min(1-|p|) LPF = 0.001913 @ 192k, BPF = 0.002729 @ 3k; IEEE double mandated | dB / Margin | [MATHEMATICALLY DERIVED] |
+| 38 | S3 LF CPU Reduction Ratio | 6.1060x -> 6.11x @ 192k (51.840 M vs 7.680 M LPF + 0.810 M BPF = 8.490 M MAC/s) | Ratio | [MATHEMATICALLY DERIVED] |
+| 39 | S3 Normative Disclaimer (Verbatim) | « Ce banc IIR est une architecture d'analyse interne. Il ne revendique pas la conformité IEC 61260 Classe 1. » | Text | [PROPOSED — NOT IMPLEMENTED] |
+| 40 | Baseline BasicAnalyzer Exact Op Count | 0.3.3: 2.112 M bfly/s * 16 FLOP (w*=wLen) + Hann + 213 bands = 34.416 MFLOP/s (35.184 M w/ pushSamples @ 192k) | MFLOP/s | [OFFLINE CALCULATION EXECUTED] |
+| 41 | Proposed STFT Dual-Ch LUT (50% Hann) | 51.840 MFLOP/s (25.920 M MAC-eq/s) @ 192k generic 10 FLOP/bfly; 47.232 MFLOP/s trivial-twiddle lower bound | MFLOP/s | [MATHEMATICALLY DERIVED] |
+| 42 | Packed L+iR STFT: Explicit vs Power-Folded | 50% @ 192k: Explicit 8*(N/2-1) unpack (1.536 M = ~8*Fs) -> 28.416 MFLOP/s (14.208 M MAC-eq/s); Folded 4*(N/2-1) -> 27.648 M (13.824 M MAC-eq/s); 75% Exp: 56.831 M | MFLOP/s | [MATHEMATICALLY DERIVED] |
+| 43 | Post-FFT Spectral Bands & Descriptors | 8 legacy + 21 mid/high 1/3-oct + Transient Flux + Centroid/Rolloff/Flatness/Slope = 0.858 M MAC-eq/s (1.716 MFLOP/s @ 192k) | MAC-eq / FLOP | [MATHEMATICALLY DERIVED] |
+| 44 | Stereo Cross-Term & Sanitization | sum(L*R) = 0.192 M MAC-eq/s (0.384 MFLOP/s @ 192k); !std::isfinite = 384,000 checks/s | MAC-eq / Checks | [MATHEMATICALLY DERIVED] |
+| 45 | Total Reconciled Worker DSP (@ 192k, no TP) | Dual-Ch LUT: 40.461 M MAC-eq/s (80.922 MFLOP/s); Packed Explicit: 28.749 M (57.498 MFLOP/s); Packed Folded: 28.365 M (56.730 MFLOP/s) | MAC-eq / FLOP | [MATHEMATICALLY DERIVED] |
+| 46 | Total Reconciled Worker DSP (@ 192k, +TP A) | Dual-Ch LUT + TP A: 58.893 M MAC-eq/s (117.786 MFLOP/s); Packed Explicit + TP A: 47.181 M (94.362 MFLOP/s); Packed Folded + TP A: 46.797 M | MAC-eq / FLOP | [MATHEMATICALLY DERIVED] |
+| 47 | Quantified Memory Cat A / B / C (@ 192k) | Cat A: 4,259,848 B [EXISTING — SOURCE VERIFIED]; Cat B: 1,555,480 B (Proposed); Cat C: 8,192 B (NOT VERIFIED provisional estimate) | Bytes | [MATHEMATICALLY DERIVED] |
+| 48 | Quantified Total RAM & 65-Inst Scaling | @ 192k: 5,823,520 B (5.554 MiB), 65x=378,528,800 B (360.99 MiB); @ 48k: 2,505,760 B (2.390 MiB), 65x=155.33 MiB | Bytes / MiB | [MATHEMATICALLY DERIVED] |
+| 49 | Unquantified Dynamic Runtime/Host Memory | SessionRegistry, UdsServer/UdsTransport, std::string/std::deque, allocator/JUCE/AU host overhead (NOT VERIFIED — INSUFFICIENT EVIDENCE) | Status | [NOT TESTED] |
+| 50 | Build & Install Script Audit Status | 4 scripts SHA-256 + bash -n rc 0 (GNU 5.2.15); install:172 (SIGPIPE 141), :263 (rollback_failed exit masked), Apple Bash 3.2.57 & test_install_step0_3.sh unrun | Shell | [NOT EXECUTED] |
+| 51 | Test Evidence Classification | Existing repo (18 files in tests/), Offline Python executed, C++/shell specified unrun, Proposed future telemetry, Blocked (TP/steadyNowNs) | Matrix | [EXISTING — SOURCE VERIFIED] |
+| 52 | Hardware/Compliance Blockers & Verdict | Table 4, EBU WAV, HF K-wt, steadyNowNs Darwin RT, Logic 11, arm64 CPU, macOS Bash 3.2.57 open; Verdict B | Verdict | [UNRESOLVED — IMPLEMENTATION BLOCKED] |
+
+================================================================================
+END OF FINAL AUDIT REPORT REV 3.10
+================================================================================
