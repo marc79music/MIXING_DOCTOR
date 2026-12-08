@@ -49,6 +49,23 @@ endif()
 find_package(Threads REQUIRED)
 target_link_libraries(MixingDoctorCore PUBLIC Threads::Threads)
 
+add_library(MixingDoctorDsp STATIC
+    plugins/common/dsp/IntegratedLoudness.cpp
+)
+
+target_include_directories(MixingDoctorDsp
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/plugins/common
+)
+
+target_compile_features(MixingDoctorDsp PUBLIC cxx_std_20)
+
+if(MSVC)
+    target_compile_options(MixingDoctorDsp PRIVATE /W4 /WX)
+else()
+    target_compile_options(MixingDoctorDsp PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Werror)
+endif()
+
 if(MD_BUILD_PLUGINS AND APPLE)
     add_subdirectory(plugins)
 elseif(MD_BUILD_PLUGINS AND NOT APPLE)
