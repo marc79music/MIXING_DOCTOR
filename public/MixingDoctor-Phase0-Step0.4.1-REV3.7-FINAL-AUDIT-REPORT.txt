@@ -1,0 +1,472 @@
+================================================================================
+MIXING DOCTOR — PHASE 0.4.1 DSP ANALYSIS ENGINE
+MATHEMATICAL RECONCILIATION & DEFINITIVE TECHNICAL AUDIT REPORT (REV 3.7)
+================================================================================
+
+Date: 2026-12-08
+Document ID: MD-PHASE-0.4.1-FINAL-AUDIT-REV3_7
+Repository: https://github.com/marc79music/MIXING_DOCTOR (branch: main)
+Baseline Implementation: Phase 0 Step 0.3.3 FINAL
+Expected Upstream Baseline Commit: c0a9423a8ff6865d288861754572b57a58e9fdea
+Local Baseline Verification: 64/64 non-doc files SHA-256 identical to
+  public/MixingDoctor-Phase0-Step0.3.3-FINAL.zip (0 missing, 0 modified)
+Previous Specification Reference: Phase 0.4.1 REV 3.6
+Target Specification: Phase 0.4.1 — Mathematical Reconciliation REV 3.7
+Target Platform: macOS Apple Silicon (arm64 AUv2), Logic Pro 11 (NOT EXECUTED)
+Authorization Status: STRICTLY SPECIFICATION & AUDIT ONLY — ZERO IMPLEMENTATION
+GitHub Synchronization: NOT PERFORMED — ZERO REMOTE GIT COMMANDS EXECUTED
+
+================================================================================
+0. EPISTEMIC CLASSIFICATION LEDGER & VALIDATION CATEGORIES (A - G)
+================================================================================
+
+Every technical claim, formula, and metric in this report carries its strict
+evidentiary classification:
+- [EXISTING — SOURCE VERIFIED] (Category A): Verified directly in unmodified
+  Phase 0.3.3 C++ / CMake / script files in this workspace.
+- [PROPOSED — NOT IMPLEMENTED] (Category F): Designed Phase 0.4.1 feature NOT
+  present in Phase 0.3.3 source or scripts.
+- [MATHEMATICALLY DERIVED] (Category B / C): Analytically proved or computed via
+  IEEE-754 double-precision Python verification executed inline (no scripts saved).
+- [NOT EXECUTED] / [NOT TESTED] (Category C / D / E): C++ tests, shell matrix,
+  Apple Bash 3.2.57 execution, macOS arm64 builds, and Logic Pro 11 checks NOT run.
+- [UNRESOLVED — IMPLEMENTATION BLOCKED] (Category G): Blocked pending official ITU
+  Table 4 literals, EBU WAV bitstreams, or Apple Silicon hardware traces.
+
+================================================================================
+1. RECORD OF WORKSPACE STATE & INTEGRITY VERIFICATION
+================================================================================
+
+1.1 Workspace Metadata Audit [EXISTING — SOURCE VERIFIED]:
+- Command: git status --short --branch
+  Result: exit code 128 — "fatal: not a git repository (or any of the parent
+  directories): .git". The .git metadata directory is absent from the /app/applet
+  sandbox snapshot; therefore local git commits cannot be queried or written in
+  this environment, and REV 3.7 neither initializes a synthetic .git store nor
+  fabricates commit hashes.
+- Cryptographic Baseline Integrity Check:
+  Verified every entry in public/MixingDoctor-Phase0-Step0.3.3-FINAL.zip against
+  workspace files via SHA-256:
+  * Total baseline entries checked: 64
+  * Exact byte-for-byte SHA-256 matches: 64 (core/, plugins/, tests/, cmake/,
+    CMakeLists.txt, scripts/)
+  * Missing files: 0 | Modified files: 0
+- Container Shell Environment Check:
+  Command: bash --version | head -n 2
+  Result: GNU bash, version 5.2.15(1)-release (x86_64-pc-linux-gnu)
+  (Apple macOS Bash 3.2.57 is NOT available in this Linux container.)
+- Source Code Modifications Performed: ZERO.
+- Binary / AU / ZIP Artifacts Created: ZERO.
+
+1.2 Exact Documentation Deliverables Created (REV 3.7 ONLY — 7 Files):
+1. MixingDoctor/docs/PHASE0_4_1_REPOSITORY_AUDIT_REV3_7.md
+2. MixingDoctor/docs/PHASE0_4_1_DSP_SPECIFICATION_REV3_7.md
+3. MixingDoctor/docs/PHASE0_4_1_PERFORMANCE_BUDGET_REV3_7.md
+4. MixingDoctor/docs/PHASE0_4_1_TEST_PLAN_REV3_7.md
+5. MixingDoctor/docs/PHASE0_4_1_OPEN_ISSUES_REV3_7.md
+6. MixingDoctor/docs/PHASE0_4_1_BUILD_SCRIPT_AUDIT_REV3_7.md
+7. public/MixingDoctor-Phase0-Step0.4.1-REV3.7-FINAL-AUDIT-REPORT.txt
+
+================================================================================
+2. EXECUTIVE SUMMARY & FINAL VERDICT
+================================================================================
+
+FINAL VERDICT: B — READY WITH EXPLICIT TECHNICAL RESERVATIONS
+
+Implementation Performed: NO (STRICTLY PROHIBITED)
+Implementation Authorization Granted: NO
+Baseline Phase 0.3.3 Integrity: 64/64 non-doc files 100% SHA-256 verified
+
+Key Technical Reconciliations & Corrections in REV 3.7:
+1. Epistemic Re-Classification of Source vs. Proposed Structures:
+   - Corrected REV 3.6 mislabeling: BlockDescriptor (40 B) and descRing_ (32,768
+     slots) DO NOT EXIST in Phase 0.3.3 [PROPOSED — NOT IMPLEMENTED].
+   - Documented actual Phase 0.3.3 baseline defects: tapAudioDouble chunks in
+     512-sample slices ignoring return values (TrackRuntime.cpp:549-576,
+     MasterRuntime.cpp:254-281); MasterRuntime ignores isBypassed (:216,:232)
+     and never reads playhead (:376-385).
+2. Host Callback Uncertainty & Full 78-Cell Callback + Descriptor Matrices:
+   - Verified prepareToPlay() std::max(samplesPerBlock, 64) allocates buffer size
+     only; processBlock() enforces ZERO min/max guard on buffer.getNumSamples().
+   - Formal determination: NO UNIVERSAL CALLBACK MAXIMUM OR MINIMUM ESTABLISHED.
+3. Option A Atomic Whole-Callback Admission (Inline pushBlockDouble):
+   - Formally compared Options A / B / C. Adopted Option A with upfront race-free
+     SPSC check and inline double->float ring write (0 B extra scratch).
+   - Specified explicit DISC-11 behavior for numSamples == 0 (seqlock/bypass only).
+4. Mandatory Discontinuity & Filter State Policy (Strategy A: Full Reset):
+   - Itemized all 9 DSP/telemetry state components: cumulative I and LRA bins
+     PRESERVED; partial 100ms, M/S sliding windows, K-weight IIRs, S3 LPF/BPFs,
+     STFT overlap, True Peak delay, and transient EMA cleared on discontinuity.
+5. Reconciled BS.1770-4 Overlapping Windows & 10 LUFS Scenarios (LUFS-01..10):
+   - Proved REV 3.6 Repo Audit (-24.91, -26.61, -29.46) double-subtracted -0.691
+     and DSP Spec (-25.79 / -35.79) used 10s+10s; normative LUFS-01 values are
+     -24.2206, -25.9245, -28.7681 LUFS, Gamma_rel = -37.6220, I = -23.0643 LUFS.
+   - Refuted false universal <= 0.033 LU claim: LUFS-01 shift hits 0.0377 LU
+     (+512 @ 48k), short clips reach 0.2897 LU, and 100ms impulse LUFS-09 shifts
+     0.9648 LU when split across 400 ms windows.
+6. Reconciled EBU Tech 3342 v3.0 Deterministic 16-Scenario LRA Suite (LRA-01..16):
+   - Replaced contradictory REV 3.6 placeholders with explicit deterministic
+     sub-block definitions + SplitMix64 seed 0x4D443034315F3136.
+   - Verified MaxError = 0.0399 LU (LRA-03), RMSError = 0.0219 LU (tol <= 0.10 LU).
+7. Reconciled Worker DSP (LUT Radix-2 STFT FLOPs) & Reconciled Memory (A/B/C):
+   - Fixed REV 3.6 STFT undercount: 2*Fs*log2(N_fft) = 4.992 M @ 192k counted
+     butterflies/s, NOT FLOPs or MACs/s. Actual scalar LUT Radix-2 STFT =
+     51.840 MFLOP/s (25.920 M MAC-eq/s); Total Active Worker DSP @ 192 kHz =
+     39.411 M MAC-eq/s (78.822 MFLOP/s); with True Peak Interp A = 57.843 M
+     MAC-eq/s (115.686 MFLOP/s).
+   - Removed unverified REV 3.6 "0.34 us" audio-thread timing [NOT BENCHMARKED].
+   - Separated RAM into Cat A (4,259,848 B) + Cat B (1,555,480 B) + Cat C (8,192 B)
+     = 5,823,520 B (5.824 MB / 5.554 MiB per instance @ 192k; 360.99 MiB for 65).
+8. Build Script Audit Honesty:
+   - Explicitly marked build_and_install.sh as REFERENCE EXAMPLE — NOT A REPO
+     SCRIPT and Bash 3.2.57 testing as NOT EXECUTED under Linux Bash 5.2.15.
+
+================================================================================
+3. EXISTING VS. PROPOSED CLASSIFICATION LEDGER [EXISTING] / [PROPOSED]
+================================================================================
+
+- SpscAudioRingBuffer (131k-524k planar float) .. [EXISTING — SOURCE VERIFIED]
+- PlayheadSnapshot lock-free seqlock ............ [EXISTING — SOURCE VERIFIED]
+- BasicAnalyzer (Nfft=2048, 0% overlap) ......... [EXISTING — SOURCE VERIFIED]
+- prepareToPlay max(samplesPerBlock,64) only .... [EXISTING — SOURCE VERIFIED]
+- tapAudioDouble 512 chunk defect (void push) ... [EXISTING — SOURCE VERIFIED]
+- MasterRuntime bypass/playhead parity gap ...... [EXISTING — SOURCE VERIFIED]
+- BlockDescriptor (40 B) & descRing_ (32,768) ... [PROPOSED — NOT IMPLEMENTED]
+- Option A admission & inline pushBlockDouble ... [PROPOSED — NOT IMPLEMENTED]
+- Strategy A discontinuity reset ................ [PROPOSED — NOT IMPLEMENTED]
+- K-weight / BS.1770 LUFS / EBU 3342 LRA / S3 ... [PROPOSED — NOT IMPLEMENTED]
+- STFT Nfft<=8192 50% Hann LUT upgrade .......... [PROPOSED — NOT IMPLEMENTED]
+- 4x Polyphase True Peak (OD-5 Table 4 missing) . [UNRESOLVED — BLOCKED]
+- scripts/build_and_install.sh wrapper .......... [PROPOSED — REFERENCE ONLY]
+
+================================================================================
+4. ISSUE A — REAL CALLBACK SIZES & 78-CELL MATRICES [EXISTING] / [DERIVED]
+================================================================================
+
+4.1 Inspection Findings [EXISTING — SOURCE VERIFIED]:
+- TrackPluginProcessor.cpp:57 & MasterPluginProcessor.cpp:57 size ring buffers
+  using std::max(samplesPerBlock, 64) in prepareToPlay() ONLY.
+- processBlock() (:65-113) passes raw buffer.getNumSamples() without guards.
+- Conclusion: NO UNIVERSAL CALLBACK MAXIMUM OR MINIMUM ESTABLISHED.
+
+4.2 Complete 78-Cell Callback Duration Matrix (ms = N / Fs * 1000) [DERIVED]:
+Size  |   44.1 kHz |   48.0 kHz |   88.2 kHz |   96.0 kHz |  176.4 kHz |  192.0 kHz
+------+------------+------------+------------+------------+------------+-----------
+1     |  0.0227 ms |  0.0208 ms |  0.0113 ms |  0.0104 ms |  0.0057 ms |  0.0052 ms
+2     |  0.0454 ms |  0.0417 ms |  0.0227 ms |  0.0208 ms |  0.0113 ms |  0.0104 ms
+4     |  0.0907 ms |  0.0833 ms |  0.0454 ms |  0.0417 ms |  0.0227 ms |  0.0208 ms
+8     |  0.1814 ms |  0.1667 ms |  0.0907 ms |  0.0833 ms |  0.0454 ms |  0.0417 ms
+16    |  0.3628 ms |  0.3333 ms |  0.1814 ms |  0.1667 ms |  0.0907 ms |  0.0833 ms
+32    |  0.7256 ms |  0.6667 ms |  0.3628 ms |  0.3333 ms |  0.1814 ms |  0.1667 ms
+64    |  1.4512 ms |  1.3333 ms |  0.7256 ms |  0.6667 ms |  0.3628 ms |  0.3333 ms
+128   |  2.9025 ms |  2.6667 ms |  1.4512 ms |  1.3333 ms |  0.7256 ms |  0.6667 ms
+256   |  5.8050 ms |  5.3333 ms |  2.9025 ms |  2.6667 ms |  1.4512 ms |  1.3333 ms
+512   | 11.6100 ms | 10.6667 ms |  5.8050 ms |  5.3333 ms |  2.9025 ms |  2.6667 ms
+1024  | 23.2200 ms | 21.3333 ms | 11.6100 ms | 10.6667 ms |  5.8050 ms |  5.3333 ms
+2048  | 46.4399 ms | 42.6667 ms | 23.2200 ms | 21.3333 ms | 11.6100 ms | 10.6667 ms
+4096  | 92.8798 ms | 85.3333 ms | 46.4399 ms | 42.6667 ms | 23.2200 ms | 21.3333 ms
+
+4.3 Complete 78-Cell Proposed Descriptor Queue Duration Matrix (C_desc=32,768):
+Audio Ring [EXISTING]: 131,072 (2.972s @ 44.1k, 2.731s @ 48k), 262,144 (2.972s @
+88.2k, 2.731s @ 96k), 524,288 (2.972s @ 176.4k, 2.731s @ 192k).
+T_desc(N, Fs) = (32,768 * N) / Fs [seconds]:
+Size  |   44.1 kHz |   48.0 kHz |   88.2 kHz |   96.0 kHz |  176.4 kHz |  192.0 kHz
+------+------------+------------+------------+------------+------------+-----------
+1     |    0.743 s |    0.683 s |    0.372 s |    0.341 s |    0.186 s |    0.171 s
+2     |    1.486 s |    1.365 s |    0.743 s |    0.683 s |    0.372 s |    0.341 s
+4     |    2.972 s |    2.731 s |    1.486 s |    1.365 s |    0.743 s |    0.683 s
+8     |    5.944 s |    5.461 s |    2.972 s |    2.731 s |    1.486 s |    1.365 s
+16    |   11.889 s |   10.923 s |    5.944 s |    5.461 s |    2.972 s |    2.731 s
+32    |   23.777 s |   21.845 s |   11.889 s |   10.923 s |    5.944 s |    5.461 s
+64    |   47.554 s |   43.691 s |   23.777 s |   21.845 s |   11.889 s |   10.923 s
+128   |   95.109 s |   87.381 s |   47.554 s |   43.691 s |   23.777 s |   21.845 s
+256   |  190.218 s |  174.763 s |   95.109 s |   87.381 s |   47.554 s |   43.691 s
+512   |  380.436 s |  349.525 s |  190.218 s |  174.763 s |   95.109 s |   87.381 s
+1024  |  760.871 s |  699.051 s |  380.436 s |  349.525 s |  190.218 s |  174.763 s
+2048  | 1521.743 s | 1398.101 s |  760.871 s |  699.051 s |  380.436 s |  349.525 s
+4096  | 3043.486 s | 2796.203 s | 1521.743 s | 1398.101 s |  760.871 s |  699.051 s
+Effective buffering T_eff = min(T_audio, T_desc) >= 2.731 s for all N >= 16.
+
+================================================================================
+5. ISSUE B & C — ADMISSION OPTIONS A/B/C & PARITY DEFECTS
+================================================================================
+
+- Baseline Double Defect [EXISTING — SOURCE VERIFIED]:
+  TrackRuntime.cpp:549-576 and MasterRuntime.cpp:254-281 slice double buffers
+  into kDoubleChunkFrames = 512 and cast (void)ring_.pushBlock(...), risking
+  partial callback truncation when free space drops mid-callback.
+- Option Comparison [PROPOSED — NOT IMPLEMENTED]:
+  * Option A (ADOPTED): Inline pushBlockDouble overload + SPSC reservation check
+    (audioRing.availableToWrite() >= numSamples && descRing.availableToWrite() >= 1)
+    before writing; release-commits 1 BlockDescriptor; drop-both atomically on
+    overflow (droppedSamples += numSamples, ++droppedAudioCallbacks,
+    discontinuityPending = true). 0 B stack/heap conversion scratch.
+    For numSamples == 0 (DISC-11): updates playhead seqlock & bypass only.
+  * Option B (Rejected): Split descriptors per 512-frame chunk (partial corruption).
+  * Option C (Rejected): 32 KiB audio-thread stack scratch capped at 4096.
+- Master Parity Defect [EXISTING -> PROPOSED FIX]:
+  MasterRuntime.cpp:216,232 ignores isBypassed and :376-385 ignores playhead;
+  Phase 0.4.1 enforces identical BlockDescriptor gating for TRACK and MASTER.
+
+================================================================================
+6. MANDATORY COMPONENT DISCONTINUITY TABLE (STRATEGY A) [PROPOSED]
+================================================================================
+
+Triggered on discontinuityBefore / jump / bypass edge / overflow drop:
+1. Cumulative Integrated Loudness (I: sum z_j, counts) -> PRESERVED UNTOUCHED
+2. LRA Histogram (1,800 bins & counts)                 -> PRESERVED UNTOUCHED
+3. Active Partial 100 ms Sub-Block (< 0.1*Fs)          -> DISCARDED & ZEROED
+4. Momentary (400 ms, 4 slots) & Short-Term (3s, 30)   -> RESET / CLEARED
+5. K-Weighting IIR Biquads (Stages 1 & 2)              -> ZERO DELAY LINES
+6. True Peak 4x FIR History (12 taps/ch [BLOCKED])     -> ZERO DELAY LINE
+7. S3 8th-Order LPF (4 biq) & 9 BPFs (27 biq) + phase  -> ZERO STATES & RESET
+8. STFT Accumulation & 50% Overlap Buffer (fillPos=0)  -> ZERO BUFFER & RESET
+9. Live Telemetry (RMS/Peak/Phase/Transient EMA hold)  -> RESET WINDOW & EMA
+
+================================================================================
+7. BS.1770-4 OVERLAPPING WINDOWS & 10 LUFS RECONCILIATION [MATHEMATICALLY DERIVED]
+================================================================================
+
+7.1 Exact LUFS-01 Mathematical Proof (10s @ -23 + 20s @ -40, 48 kHz, J=297):
+With p_-23 = 10^((-23+0.691)/10) and p_-40 = 10^((-40+0.691)/10):
+- Blocks j=0..96   (97): -23.0000 LUFS (> Gamma_rel, RETAINED)
+- Block  j=97       (1): -24.2206 LUFS (> Gamma_rel, RETAINED)
+- Block  j=98       (1): -25.9245 LUFS (> Gamma_rel, RETAINED)
+- Block  j=99       (1): -28.7681 LUFS (> Gamma_rel, RETAINED)
+- Blocks j=100..296(197): -40.0000 LUFS (< Gamma_rel, GATED OUT)
+L_ungated = -27.6220 LUFS | Gamma_rel = -37.6220 LUFS | |J_rel| = 100
+Integrated Loudness I = -23.0643 LUFS.
+(Root cause of REV 3.6 errors: Repo Audit double-subtracted -0.691 yielding
+-24.91/-26.61/-29.46; DSP Spec quoted -25.79/-35.79 for 10s+10s & rounded.)
+
+7.2 Complete 10-Scenario Boundary Shift Table (48 kHz Nominal):
+ID      | Profile                     |   J | J_rel |  Gamma_rel |      I_0 | 512@48k | 1024@44.1k | 4096@48k
+--------+-----------------------------+-----+-------+------------+----------+---------+------------+---------
+LUFS-01 | 10s@-23 + 20s@-40           | 297 |   100 |   -37.6220 | -23.0643 | 0.0377  | 0.0323     | 0.0370
+LUFS-02 | 10s@-23 + 20s@-36           | 297 |   297 |   -37.3753 | -27.3753 | 0.0041  | 0.0088     | 0.0326
+LUFS-03 | 10s@-40 + 20s@-23           | 297 |   200 |   -34.7072 | -23.0320 | 0.0023  | 0.0162     | 0.0030
+LUFS-04 | 2s@-40 + 3s@-23             |  47 |    30 |   -35.1166 | -23.2182 | 0.0159  | 0.1049     | 0.0140
+LUFS-05 | 1s@-23 + 1s@-40             |  17 |    10 |   -35.9245 | -23.6905 | 0.0536  | 0.2897     | 0.4481
+LUFS-06 | 5.0s@-23 + 5.0s@-40         |  97 |    50 |   -35.9245 | -23.1296 | 0.0094  | 0.0639     | 0.0755
+LUFS-07 | 5.05s@-23 + 4.95s@-40       |  97 |    51 |   -35.8817 | -23.1702 | 0.0093  | 0.0202     | 0.0095
+LUFS-08 | 5.025s@-23 + 4.975s@-40     |  97 |    51 |   -35.9030 | -23.1920 | 0.0093  | 0.0635     | 0.0716
+LUFS-09 | 5s@-40 + 0.1s@-10 + 4.9s@-40|  97 |     4 |   -39.4696 | -16.0076 | 0.9648  | 0.9648     | 0.9648
+LUFS-10 | 5s@-23 + 0.1s@-60 + 4.9s@-23|  97 |    97 |   -33.0450 | -23.0450 | 0.0000  | 0.0000     | 0.0000
+
+Refutation of Prior Universal Bound: NO universal <= 0.033 LU bound exists
+across arbitrary transitions (LUFS-01 = 0.0377 LU; LUFS-09 = 0.9648 LU).
+
+================================================================================
+8. TRUE PEAK (OD-5 BLOCKED) & S3 HYBRID LF BANK (OD-3) [DERIVED / BLOCKED]
+================================================================================
+
+8.1 True Peak 45-Degree Sine & Complexity:
+- x(t) = sin(2*pi*(Fs/4)*t + pi/4), A = 1.0:
+  Continuous True Peak = 0.0000 dBTP; Discrete Sample Peak = -3.0103 dBFS;
+  Inter-Sample Overshoot = +3.0103 dB (never +3.01 dBTP).
+  Sample-normalized {+1,+1,-1,-1} (0.0000 dBFS) reaches +3.0103 dBTP.
+- 48-tap 4x Polyphase FIR: 4 phases x 12 taps = 48 MAC/ch = 96 MAC/stereo frame.
+  * Interpretation A (Normative Polyphase): 18.432 M MAC/s (36.864 MFLOP/s) @ 192k.
+  * Interpretation B (Legacy 4x Overcount): 73.728 M MAC/s @ 192k.
+- Status: [UNRESOLVED — IMPLEMENTATION BLOCKED] pending ITU BS.1770-4 Table 4.
+
+8.2 S3 Hybrid Spectral Bank (OD-3):
+Mandatory Disclaimer (Verbatim):
+« Ce banc IIR est une architecture d'analyse interne. Il ne revendique pas la conformité IEC 61260 Classe 1. »
+
+Sample Rate | D  | Fs_lf (Hz) | Nyq (Hz) | Folding Band (Hz)     | Min Atten
+------------+----+------------+----------+-----------------------+----------
+44,100 Hz   | 16 |  2756.25   | 1378.12  | 2578.35 .. 2934.15 Hz | 150.25 dB
+48,000 Hz   | 16 |  3000.00   | 1500.00  | 2822.10 .. 3177.90 Hz | 156.54 dB
+88,200 Hz   | 32 |  2756.25   | 1378.12  | 2578.35 .. 2934.15 Hz | 149.67 dB
+96,000 Hz   | 32 |  3000.00   | 1500.00  | 2822.10 .. 3177.90 Hz | 155.95 dB
+176,400 Hz  | 64 |  2756.25   | 1378.12  | 2578.35 .. 2934.15 Hz | 149.52 dB
+192,000 Hz  | 64 |  3000.00   | 1500.00  | 2822.10 .. 3177.90 Hz | 155.80 dB
+Reduction @ 192k: 51.840 M (undecimated 9 BPFs) / (7.680 M LPF + 0.810 M BPFs =
+8.490 M) = 6.1060x -> 6.11x.
+
+================================================================================
+9. RECONCILED WORKER DSP & MEMORY BUDGETS (CAT A / B / C) [DERIVED]
+================================================================================
+
+9.1 Reconciled Worker Thread DSP (MAC-eq/s & MFLOP/s, Stereo; 1 MAC = 2 FLOPs):
+Subsystem               |  44.1 kHz |  48.0 kHz |  88.2 kHz |  96.0 kHz | 176.4 kHz | 192.0 kHz
+------------------------+-----------+-----------+-----------+-----------+-----------+----------
+K-Weighting Pre-Filter  |   0.882 M |   0.960 M |   1.764 M |   1.920 M |   3.528 M |   3.840 M
+100ms Energy Accum      |   0.088 M |   0.096 M |   0.176 M |   0.192 M |   0.353 M |   0.384 M
+LUT STFT (MAC-eq/s)     |   5.072 M |   5.520 M |  11.025 M |  12.000 M |  23.814 M |  25.920 M
+  (LUT STFT MFLOP/s)    |  (10.143) |  (11.040) |  (22.050) |  (24.000) |  (47.628) |  (51.840)
+  (REV3.6 ButterflyRate)|   (0.970) |   (1.056) |   (2.117) |   (2.304) |   (4.586) |   (4.992)
+S3 Anti-Aliasing LPF    |   1.764 M |   1.920 M |   3.528 M |   3.840 M |   7.056 M |   7.680 M
+S3 9 Decimated BPFs     |   0.744 M |   0.810 M |   0.744 M |   0.810 M |   0.744 M |   0.810 M
+RMS, Peak & Crest       |   0.176 M |   0.192 M |   0.353 M |   0.384 M |   0.706 M |   0.768 M
+LRA Hist (ops / 2)      |   0.009 M |   0.009 M |   0.009 M |   0.009 M |   0.009 M |   0.009 M
+------------------------+-----------+-----------+-----------+-----------+-----------+----------
+TOTAL ACTIVE (MAC-eq/s) |   8.735 M |   9.507 M |  17.600 M |  19.155 M |  36.210 M |  39.411 M
+TOTAL ACTIVE (MFLOP/s)  |  17.471 M |  19.014 M |  35.199 M |  38.310 M |  72.419 M |  78.822 M
+TP Polyphase (Interp A) |   4.234 M |   4.608 M |   8.467 M |   9.216 M |  16.934 M |  18.432 M
+TOT w/ TP_A (MAC-eq/s)  |  12.969 M |  14.115 M |  26.067 M |  28.371 M |  53.144 M |  57.843 M
+TOT w/ TP_A (MFLOP/s)   |  25.938 M |  28.230 M |  52.133 M |  56.742 M | 106.288 M | 115.686 M
+
+Audio Thread Execution Timing: [NOT BENCHMARKED ON APPLE SILICON] (prior REV 3.6
+"0.34 us" claim was unmeasured and is removed).
+
+9.2 Reconciled Memory Footprint (@ Worst-Case 192 kHz Stereo):
+- Category A [EXISTING — SOURCE VERIFIED]:
+  * SpscAudioRingBuffer (524,288 x 2 x 4B) .............. 4,194,304 B
+  * drainL_ + drainR_ (2,048 x 2 x 4B) ...................... 16,384 B
+  * BasicAnalyzer (Nfft=2048 baseline vectors) .............. 49,160 B
+  * Subtotal Category A (@ 192k; @ 48k = 1,114,120 B) ... 4,259,848 B (4.063 MiB)
+- Category B [PROPOSED — NOT IMPLEMENTED]:
+  * BlockDescriptor SPSC Queue (32,768 x 40B) ........... 1,310,720 B
+  * STFT Upgrade Delta (229,384 B - 49,160 B) .............. 180,224 B
+  * S3 Decimated Buffer (4,096 x 2 x 4B) .................... 32,768 B
+  * S3 IIR Biquad Bank (31 sections x 72B) ................... 2,232 B
+  * BS.1770 K-Weighting + Accum (2 x 72B + 16B) ................ 160 B
+  * BS.1770 30-Slot Energy Ring (30 x 2 x 8B) .................. 480 B
+  * LRA Histogram (1,800 bins x 16B) ........................ 28,800 B
+  * True Peak 12-Tap Delay Line (2 x 12 x 4B [BLOCKED]) ......... 96 B
+  * Subtotal Category B (@ 192k) ........................ 1,555,480 B (1.483 MiB)
+- Category C [ESTIMATED — SOURCE CONTEXT]:
+  * Runtime fixed scalar fields, atomics, alignment pad ....... 8,192 B (0.008 MiB)
+- RECONCILED PER-INSTANCE TOTAL (A+B+C @ 192k):
+  5,823,520 B = 5.824 MB (decimal) = 5.554 MiB (binary).
+- Multi-Instance Scaling (@ 192 kHz):
+  * 1 TRACK (standalone) ......  1 inst:   5,823,520 B (  5.82 MB /   5.55 MiB)
+  * 1 MASTER (standalone) .....  1 inst:   5,823,520 B (  5.82 MB /   5.55 MiB)
+  * 16 TRACK + 1 MASTER ....... 17 inst:  98,999,840 B ( 99.00 MB /  94.41 MiB)
+  * 32 TRACK + 1 MASTER ....... 33 inst: 192,176,160 B (192.18 MB / 183.27 MiB)
+  * 64 TRACK + 1 MASTER ....... 65 inst: 378,528,800 B (378.53 MB / 360.99 MiB, 2.20% / 16 GiB)
+
+================================================================================
+10. LRA 16-SCENARIO DETERMINISTIC REPRODUCIBILITY LEDGER [MATHEMATICALLY DERIVED]
+================================================================================
+
+Model: EBU Tech 3342 v3.0 (Fs=48 kHz, 3.0s window = 30 sub-blocks, 100ms hop),
+nearest-rank ceil(p*N)-1 vs 1,800-bin histogram ([-70, +20] LUFS, width 0.05 LU).
+LRA-16 PRNG: SplitMix64 seed 0x4D443034315F3136. C++ Execution: [NOT TESTED].
+
+ID     | Dur   | N_ref |   P10_ref |   P95_ref | Ref LRA | N_h  | Hist LRA |  |Err|
+-------+-------+-------+-----------+-----------+---------+------+----------+--------
+LRA-01 | 20.0s |   171 |  -20.0000 |  -20.0000 |  0.0000 |  171 |   0.0000 | 0.0000
+LRA-02 | 40.0s |   371 |  -30.0000 |  -15.0000 | 15.0000 |  371 |  15.0000 | 0.0000
+LRA-03 | 60.0s |   563 |  -36.0468 |  -12.1069 | 23.9399 |  563 |  23.9000 | 0.0399
+LRA-04 | 90.0s |   871 |  -30.0000 |  -12.0000 | 18.0000 |  871 |  18.0000 | 0.0000
+LRA-05 | 45.0s |   421 |  -21.0076 |  -18.1471 |  2.8604 |  421 |   2.9000 | 0.0396
+LRA-06 |180.0s |  1771 |  -12.3896 |  -11.2741 |  1.1155 | 1771 |   1.1000 | 0.0155
+LRA-07 |300.0s |  2000 |  -22.0000 |  -10.0000 | 12.0000 | 2000 |  12.0000 | 0.0000
+LRA-08 |120.0s |   800 |  -28.0000 |  -14.0000 | 14.0000 |  800 |  14.0000 | 0.0000
+LRA-09 | 60.0s |   571 |  -12.9828 |  -12.9828 |  0.0000 |  571 |   0.0000 | 0.0000
+LRA-10 | 75.0s |   721 |  -23.2994 |  -17.9159 |  5.3835 |  721 |   5.3500 | 0.0335
+LRA-11 | 90.0s |   871 |  -53.7920 |  -35.7053 | 18.0867 |  871 |  18.0500 | 0.0367
+LRA-12 |  5.0s |    21 |  -21.0786 |  -18.3031 |  2.7755 |   21 |   2.7500 | 0.0255
+LRA-13 |  3.5s |     6 |  -21.1758 |  -20.2935 |  0.8824 |    6 |   0.9000 | 0.0176
+LRA-14 | 30.0s |   127 |  -36.9005 |  -22.3678 | 14.5327 |  127 |  14.5500 | 0.0173
+LRA-15 | 50.0s |   471 |  -28.0000 |  -12.0000 | 16.0000 |  471 |  16.0000 | 0.0000
+LRA-16 |100.0s |   971 |  -30.4698 |  -16.8436 | 13.6262 |  971 |  13.6500 | 0.0238
+MaxError = 0.0399 LU (LRA-03) | RMSError = 0.0219 LU | Acceptance Tol <= 0.10 LU.
+
+================================================================================
+11. BUILD SCRIPT AUDIT SUMMARY [EXISTING] / [PROPOSED] / [NOT EXECUTED]
+================================================================================
+
+- Existing Baseline Scripts (SHA-256 verified): build_step0_3.sh (46 lines),
+  install_step0_3.sh (377 lines), uninstall_step0_3.sh (21 lines),
+  package_zip.sh (31 lines).
+- install_step0_3.sh observations: line 172 plutil|grep -q SIGPIPE hazard under
+  pipefail; line 263 exit code 1 fails to distinguish rollback_failed=1.
+- build_and_install.sh: REFERENCE EXAMPLE — NOT A REPOSITORY SCRIPT (absent from
+  MixingDoctor/scripts/). Helpers never modify set -e/set +e; top-level caller
+  owns errexit; immediate PIPESTATUS capture.
+- Environment Truth: Container runs GNU bash 5.2.15; bash -n validates syntax
+  under Bash 5.2.15 ONLY. Apple Bash 3.2.57 & SH-01..SH-08 are [NOT EXECUTED].
+
+================================================================================
+12. CROSS-DOCUMENT CONSISTENCY MATRIX (ALL 33 PARAMETERS)
+================================================================================
+
+#  | Parameter                      | Authoritative Reconciled Value            | Units    | Status
+---+--------------------------------+-------------------------------------------+----------+-----------------------
+1  | Baseline Upstream Commit Ref   | c0a9423a8ff6865d288861754572b57a58e9fdea  | SHA/Hash | [EXISTING-VERIFIED]
+2  | Supported Sample Rates         | 44100, 48000, 88200, 96000, 176400, 192000| Hz       | [EXISTING-VERIFIED]
+3  | Supported Channel Modes        | Mono (1), Stereo (2), dynamic             | Channels | [EXISTING-VERIFIED]
+4  | Audio Thread Latency           | 0 (setLatencySamples(0))                  | Samples  | [EXISTING-VERIFIED]
+5  | Host Callback Size Guarantee   | NO UNIVERSAL MAXIMUM OR MINIMUM ESTAB.    | Samples  | [EXISTING-VERIFIED]
+6  | Audio Ring Cap (44.1/48k)      | 131,072 (2.972s @ 44.1k, 2.731s @ 48k)    | Frames   | [EXISTING-VERIFIED]
+7  | Audio Ring Cap (88.2/96k)      | 262,144 (2.972s @ 88.2k, 2.731s @ 96k)    | Frames   | [EXISTING-VERIFIED]
+8  | Audio Ring Cap (176.4/192k)    | 524,288 (2.972s @ 176.4k, 2.731s @ 192k)  | Frames   | [EXISTING-VERIFIED]
+9  | Descriptor Ring Capacity       | 32,768 (2^15)                             | Entries  | [PROPOSED-NOT IMPL]
+10 | BlockDescriptor Struct Size    | 40                                        | Bytes    | [PROPOSED-NOT IMPL]
+11 | Callback Admission Policy      | Option A (Atomic Whole + pushBlockDouble) | Policy   | [PROPOSED-NOT IMPL]
+12 | Overflow Handling Policy       | Drop-both atomically + discontinuity flag | Policy   | [PROPOSED-NOT IMPL]
+13 | Discontinuity Filter Strategy  | Strategy A (Full Reset; preserve I & LRA) | Strategy | [PROPOSED-NOT IMPL]
+14 | Transport Freshness Timeout    | 150                                       | ms       | [PROPOSED-NOT IMPL]
+15 | TRACK / MASTER Semantic Parity | Unified BlockDescriptor gating            | Policy   | [PROPOSED-NOT IMPL]
+16 | Integrated LUFS Window & Hop   | 400 ms / 100 ms                           | Time     | [MATH-DERIVED]
+17 | LUFS Absolute & Relative Gates | -70.0 LUFS / L_ungated - 10.0 LU          | LUFS/LU  | [MATH-DERIVED]
+18 | LUFS-01 Mixed & Final I        | -24.2206, -25.9245, -28.7681; I=-23.0643  | LUFS     | [MATH-DERIVED]
+19 | LUFS Transition Bound Finding  | No universal <=0.033 LU (LUFS-09=0.9648)  | LU       | [MATH-DERIVED]
+20 | LRA Window, Hop & Rel Gate     | 3.0 s (30 sub-blks) / 100 ms / S_ung - 20 | Time/LU  | [MATH-DERIVED]
+21 | LRA Percentile & Histogram     | ceil(p*N)-1; 1,800 bins (0.05 LU)         | Index/Bin| [MATH-DERIVED]
+22 | LRA 16-Scenario Error Bounds   | MaxError=0.0399 LU; RMSError=0.0219 LU    | LU       | [MATH-DERIVED]
+23 | True Peak Status & 45-Deg Math | 0.0000 dBTP vs -3.0103 dBFS; BLOCKED      | dBTP/dBFS| [UNRESOLVED-BLOCKED]
+24 | True Peak Complexity (A vs B)  | Interp A=18.432M MAC/s; B=73.728M overcnt | M MAC/s  | [MATH-DERIVED]
+25 | S3 Decimation & Anti-Alias LPF | D in {16,32,64}; 8th Butter 300Hz >149.5dB| Filter/dB| [MATH-DERIVED]
+26 | S3 Bandpass Bank & Reduction   | 9 bands 6th Butter; 6.11x (51.84M->8.49M) | Ratio    | [MATH-DERIVED]
+27 | S3 Normative Disclaimer        | Verbatim French non-IEC-61260 text        | Text     | [PROPOSED-NOT IMPL]
+28 | STFT Complexity (LUT Radix-2)  | 51.840 MFLOP/s (25.920 M MAC-eq/s @ 192k) | MFLOP/s  | [MATH-DERIVED]
+29 | Total Active Worker DSP (@192k)| 39.411 M MAC-eq/s (78.822 MFLOP/s)        | MAC-eq/s | [MATH-DERIVED]
+30 | Memory Cat A / B / C (@ 192k)  | Cat A 4,259,848; B 1,555,480; C 8,192 B   | Bytes    | [MATH-DERIVED]
+31 | Reconciled Total RAM / Inst    | 5,823,520 B (5.824 MB/5.554 MiB); 65=361MiB| Bytes/MiB| [MATH-DERIVED]
+32 | Build Wrapper Script Audit     | Reference Example; Bash 3.2 NOT EXECUTED  | Shell    | [NOT EXECUTED]
+33 | Hardware & Compliance Checks   | Native arm64, Logic 11, EBU WAV NOT TESTED| Status   | [UNRESOLVED-BLOCKED]
+
+================================================================================
+13. VALIDATION LEDGER (CATEGORIES A - G)
+================================================================================
+
+A. Source-Code Inspection: Real-time safety in Track/MasterRuntime, ring buffer
+   sizes, double 512 chunking defect, Master bypass/playhead gap, prepareToPlay
+   vs processBlock, SHA-256 64/64 match against MixingDoctor-Phase0-Step0.3.3-FINAL.zip.
+B. Mathematical Calculation: 78-cell callback & descriptor matrices, BS.1770-4
+   LUFS-01 analytical proof, LRA deterministic model, S3 6-rate attenuation &
+   6.11x ratio, STFT Radix-2 butterflies vs FLOPs, True Peak 45-deg & Interp A/B,
+   Memory Categories A/B/C byte-exact sums.
+C. Executed Inline Offline Calculations: Python IEEE-754 double-precision runs
+   for all 10 LUFS cases, all 16 LRA cases, 78-cell tables, and GNU Bash 5.2.15
+   syntax check. (Zero helper scripts/executables saved.)
+D. Native macOS Build Status: Phase 0.4.1 NOT built on macOS arm64.
+E. Logic Pro 11 Test Status: Phase 0.4.1 NOT tested in Logic Pro 11.
+F. Proposed Specifications Only: Option A, BlockDescriptor, descRing_, Strategy A,
+   Tripartite model, TRACK/MASTER parity, S3, STFT Nfft<=8192, build_and_install.sh.
+G. Unresolved / Blocked: BS.1770-4 Annex 2 Table 4 48 coefficients, EBU Tech
+   3341/3342 official WAV vectors, 88.2-192 kHz K-weighting HF calibration,
+   empirical Logic Pro 11 callback & transient EMA data, M1 Pro CoreAudio CPU traces.
+
+================================================================================
+14. FINAL REPORT CONCLUSION
+================================================================================
+
+PHASE 0.3.3 BASELINE INTEGRITY: VERIFIED (64/64 SHA-256 MATCH VS FINAL ZIP)
+LOCAL GIT REPOSITORY STATUS: .git DIRECTORY ABSENT IN SANDBOX (NO GIT COMMIT CREATED)
+GITHUB SYNCHRONIZATION: NOT PERFORMED (STRICTLY PROHIBITED)
+EXACT DOCUMENTATION FILES CREATED IN REV 3.7 (ONLY 7 FILES):
+1. MixingDoctor/docs/PHASE0_4_1_REPOSITORY_AUDIT_REV3_7.md
+2. MixingDoctor/docs/PHASE0_4_1_DSP_SPECIFICATION_REV3_7.md
+3. MixingDoctor/docs/PHASE0_4_1_PERFORMANCE_BUDGET_REV3_7.md
+4. MixingDoctor/docs/PHASE0_4_1_TEST_PLAN_REV3_7.md
+5. MixingDoctor/docs/PHASE0_4_1_OPEN_ISSUES_REV3_7.md
+6. MixingDoctor/docs/PHASE0_4_1_BUILD_SCRIPT_AUDIT_REV3_7.md
+7. public/MixingDoctor-Phase0-Step0.4.1-REV3.7-FINAL-AUDIT-REPORT.txt
+
+IMPLEMENTATION PERFORMED: NO
+IMPLEMENTATION AUTHORIZATION GRANTED: NO
+FINAL VERDICT: B — READY WITH EXPLICIT TECHNICAL RESERVATIONS
+CRITICAL UNRESOLVED ISSUES:
+1. ITU-R BS.1770-4 Annex 2 Table 4 48-tap FIR literals (OD-5 True Peak BLOCKED).
+2. Execution of official EBU Tech 3341 / 3342 WAV compliance bitstreams.
+3. High-frequency K-weighting pre-warping calibration at 88.2 - 192 kHz.
+4. Empirical Logic Pro 11 callback size distributions & transient EMA tuning.
+5. Physical Apple Silicon M1 Pro CoreAudio CPU & memory profiling benchmarks.
+6. macOS Apple Bash 3.2.57 execution of SH-01..SH-08 wrapper matrix.
+================================================================================
