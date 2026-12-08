@@ -40,10 +40,8 @@ struct BiquadPoleInfo {
 /**
  * Explicit calibration & resource disclosure for the configured K-weighting filterbank.
  *
- * ITU-R BS.1770-4 defines normative digital filter coefficients at 48 kHz and leaves
- * > 20 kHz weighting uncalibrated at high sample rates (88.2–192 kHz). This metadata
- * exposes the validated frequency range, exact histogram domain [-70.0, +80.0] LUFS,
- * and preallocated footprint rather than silently claiming unverified extended-band compliance.
+ * Exposes the validated frequency range, exact unified histogram domain [-70.0, +130.0] LUFS,
+ * 1 milli-LU bin resolution, and preallocated footprint.
  */
 struct LoudnessCalibrationInfo {
     double sampleRate = 0.0;
@@ -57,9 +55,9 @@ struct LoudnessCalibrationInfo {
     std::size_t maxExactBlocks = 0;
     std::size_t memoryFootprintBytes = 0;
     double histogramMinLufs = -70.0;
-    double histogramMaxLufs = 80.0;
-    double histogramBinWidthLu = 0.01;
-    std::size_t maxOverflowExactBlocks = 1024;
+    double histogramMaxLufs = 130.0;
+    double histogramBinWidthLu = 0.001;
+    std::size_t histogramTotalBins = 200000;
 };
 
 struct IntegratedLoudnessResult {
@@ -78,6 +76,17 @@ struct IntegratedLoudnessResult {
 };
 
 /**
+ * Compact histogram bin tracking energy sum, block count, and empirical minimum/maximum
+ * block energies within the bin interval for exact boundary threshold classification.
+ */
+struct HistogramBin {
+    double energySum = 0.0;
+    float minEnergy = std::numeric_limits<float>::infinity();
+    float maxEnergy = 0.0f;
+    uint32_t count = 0;
+};
+
+/**
  * Standalone ITU-R BS.1770-4 Integrated Loudness (LUFS-I) DSP analysis engine.
  *
  * Design guarantees:
@@ -90,11 +99,13 @@ struct IntegratedLoudnessResult {
  *  - Supported channel layouts: Mono (1, weight G=1.0) and Stereo (2, weights G_L=G_R=1.0).
  *  - Deterministic across arbitrary callback segmentation sizes (1 .. 4096+ samples).
  *  - Bounded preallocated gating storage: exact double block energies up to maxExactBlocks
- *    (default 72,000 blocks = 2 hours), backed by a 15,000-bin (0.01 LU, [-70.0, +80.0] LUFS)
- *    histogram with sub-bin boundary linear interpolation and 1024-element exact overflow storage
+ *    (default 72,000 blocks = 2 hours), backed by a unified 200,000-bin (1 milli-LU = 0.001 LU,
+ *    [-70.0, +130.0] LUFS) histogram with sub-bin min/max energy boundary classification
  *    for continuous streams exceeding maxExactBlocks.
  *  - Non-finite input samples (NaN, +Inf, -Inf) are sanitized to 0.0 prior to filtering so
  *    a bad sample never poisons filter delay state or subsequent blocks.
+ *  - Declared numerical domain: [-70.0, +130.0] LUFS. Blocks exceeding +130.0 LUFS or non-finite
+ *    energy trigger a deterministic NumericalError status.
  */
 class IntegratedLoudness {
 public:
@@ -109,11 +120,12 @@ public:
 
     static constexpr std::size_t kSubBlocksPerGatingBlock = 4; // 4 x 100 ms = 400 ms
     static constexpr std::size_t kDefaultMaxExactBlocks = 72000; // 2 hours @ 10 hops/s
-    static constexpr std::size_t kHistogramBins = 15000; // [-70.0, +80.0] LUFS @ 0.01 LU
+
+    // Unified high-resolution histogram: [-70.0, +130.0] LUFS @ 0.001 LU (1 milli-LU)
     static constexpr double kHistogramMinLufs = -70.0;
-    static constexpr double kHistogramMaxLufs = 80.0;
-    static constexpr double kHistogramBinWidthLu = 0.01;
-    static constexpr std::size_t kMaxOverflowExactBlocks = 1024;
+    static constexpr double kHistogramMaxLufs = 130.0;
+    static constexpr double kHistogramBinWidthLu = 0.001;
+    static constexpr std::size_t kHistogramBins = 200000;
 
     IntegratedLoudness() = default;
 
@@ -247,16 +259,10 @@ private:
     std::size_t maxExactBlocks_ = kDefaultMaxExactBlocks;
     std::vector<double> exactBlocks_;
 
-    // Histogram storage: 15,000 bins covering [-70.0, +80.0] LUFS @ 0.01 LU
-    std::vector<double> histEnergySum_;
-    std::vector<uint64_t> histCount_;
-
-    // Exact high-overflow storage for blocks >= +80.0 LUFS
-    uint64_t highOverflowCount_ = 0;
-    double highOverflowEnergySum_ = 0.0;
-    std::size_t highOverflowExactCount_ = 0;
-    double highOverflowExactEnergySum_ = 0.0;
-    std::vector<double> highOverflowExact_;
+    // Unified high-resolution histogram: 200,000 bins covering [-70.0, +130.0] LUFS @ 0.001 LU
+    std::vector<HistogramBin> bins_;
+    std::size_t minOccupiedBin_ = kHistogramBins;
+    std::size_t maxOccupiedBin_ = 0;
 };
 
 } // namespace md::dsp

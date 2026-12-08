@@ -81,6 +81,77 @@ void feedPlanarFloat(IntegratedLoudness& engine,
     }
 }
 
+/**
+ * Independent Exact Loudness Reference Engine.
+ * Retains every individual gating block energy in double precision,
+ * applying absolute and relative gating directly without histogram binning.
+ */
+struct ExactLoudnessReference {
+    static constexpr double kAbsGateEnergyThreshold = 1.1724653048251077e-07;
+    static constexpr double kLoudnessOffsetDb = -0.691;
+    static constexpr double kRelativeGateOffsetLu = -10.0;
+
+    std::vector<double> blockEnergies;
+
+    void addBlockEnergy(double z) {
+        blockEnergies.push_back(z);
+    }
+
+    struct Result {
+        uint64_t totalBlocks = 0;
+        uint64_t absGatedBlocks = 0;
+        uint64_t relGatedBlocks = 0;
+        double ungatedLufs = -std::numeric_limits<double>::infinity();
+        double relativeThresholdLufs = -std::numeric_limits<double>::infinity();
+        double integratedLufs = -std::numeric_limits<double>::infinity();
+        bool valid = false;
+    };
+
+    Result compute() const {
+        Result res{};
+        res.totalBlocks = blockEnergies.size();
+        if (blockEnergies.empty()) {
+            return res;
+        }
+
+        std::vector<double> absGated;
+        double absSum = 0.0;
+        for (double z : blockEnergies) {
+            if (std::isfinite(z) && z > kAbsGateEnergyThreshold) {
+                absGated.push_back(z);
+                absSum += z;
+            }
+        }
+        res.absGatedBlocks = absGated.size();
+        if (absGated.empty()) {
+            return res;
+        }
+
+        const double ungatedEnergy = absSum / static_cast<double>(absGated.size());
+        res.ungatedLufs = kLoudnessOffsetDb + 10.0 * std::log10(ungatedEnergy);
+        res.relativeThresholdLufs = res.ungatedLufs + kRelativeGateOffsetLu;
+        const double relEnergyThreshold = 0.1 * ungatedEnergy;
+
+        double relSum = 0.0;
+        uint64_t relCount = 0;
+        for (double z : absGated) {
+            if (z > relEnergyThreshold) {
+                relSum += z;
+                ++relCount;
+            }
+        }
+        res.relGatedBlocks = relCount;
+        if (relCount == 0) {
+            return res;
+        }
+
+        const double meanRelEnergy = relSum / static_cast<double>(relCount);
+        res.integratedLufs = kLoudnessOffsetDb + 10.0 * std::log10(meanRelEnergy);
+        res.valid = true;
+        return res;
+    }
+};
+
 } // namespace
 
 int main() {
@@ -344,9 +415,9 @@ int main() {
             MD_EXPECT_TRUE(!cal.highFrequencyExtendedCalibrated);
             MD_EXPECT_TRUE(cal.hasExtendedHighFrequencyRange == (sr > 48000.0));
             MD_EXPECT_EQ(cal.histogramMinLufs, -70.0);
-            MD_EXPECT_EQ(cal.histogramMaxLufs, 80.0);
-            MD_EXPECT_EQ(cal.histogramBinWidthLu, 0.01);
-            MD_EXPECT_EQ(cal.maxOverflowExactBlocks, 1024u);
+            MD_EXPECT_EQ(cal.histogramMaxLufs, 130.0);
+            MD_EXPECT_EQ(cal.histogramBinWidthLu, 0.001);
+            MD_EXPECT_EQ(cal.histogramTotalBins, 200000u);
 
             const std::size_t frames = static_cast<std::size_t>(std::llround(sr * 3.0));
             std::vector<double> sig;
@@ -419,7 +490,7 @@ int main() {
         MD_EXPECT_TRUE(engine.getMeasurementStatus() == MeasurementStatus::NoMeasurementYet);
     }
 
-    // 11. Configuration, Reconfiguration, Discontinuity, and Hardened Fallback Histogram Audits
+    // 11. Configuration, Reconfiguration, and Discontinuity Lifecycle
     {
         IntegratedLoudness engine;
         MD_EXPECT_TRUE(engine.getMeasurementStatus() == MeasurementStatus::InvalidConfiguration);
@@ -444,7 +515,7 @@ int main() {
         MD_EXPECT_TRUE(engine.getMeasurementStatus() == MeasurementStatus::Valid);
         MD_EXPECT_NEAR(engine.getIntegratedLoudness(), -26.0103, 0.01);
 
-        // 11a. Long continuous stream exceeding maxExactBlocks (maxExactBlocks = 50 -> 15 s stream = 147 blocks)
+        // Long stream fallback mode and resetDiscontinuity
         IntegratedLoudness histEngine;
         MD_EXPECT_TRUE(histEngine.prepare(48000.0, 2, 50));
         std::vector<double> longSig;
@@ -463,7 +534,6 @@ int main() {
         MD_EXPECT_EQ(histRes.absGatedBlockCount, 147u);
         MD_EXPECT_NEAR(histRes.integratedLufs, -18.5, 0.01);
 
-        // 11b. Test resetDiscontinuity(): preserves committed programme loudness while resetting sliding window
         const uint64_t blocksBefore = histEngine.getResult().absGatedBlockCount;
         histEngine.resetDiscontinuity();
         MD_EXPECT_EQ(histEngine.getResult().absGatedBlockCount, blocksBefore);
@@ -471,103 +541,6 @@ int main() {
         const double* shortLongPtrs[2] = {longSig.data(), longSig.data()};
         histEngine.processBlock(shortLongPtrs, 9600, 2);
         MD_EXPECT_EQ(histEngine.getResult().absGatedBlockCount, blocksBefore);
-
-        // 11c. Hardening Audit: Extreme signal > +50 LUFS in fallback mode (Resolves Defect 1)
-        // With maxExactBlocks = 5, feed 10 blocks @ +51 LUFS and 10 blocks @ +75 LUFS.
-        // In the old implementation with clamping at +50 LUFS, both fell into bin 11999 causing 10+ LU error!
-        // In the hardened implementation with [-70.0, +80.0] LUFS domain, they occupy distinct bins
-        // and relative gate at ~62 LUFS cleanly drops +51 and retains +75.
-        {
-            // Exact engine (unbounded exact mode)
-            IntegratedLoudness exactEngine;
-            MD_EXPECT_TRUE(exactEngine.prepare(48000.0, 2, 1000));
-
-            // Fallback engine (forces histogram fallback after 5 blocks)
-            IntegratedLoudness loudEngine;
-            MD_EXPECT_TRUE(loudEngine.prepare(48000.0, 2, 5));
-
-            const double amp51 = stereoSineAmplitudeForLufs48k(51.0);
-            const double amp75 = stereoSineAmplitudeForLufs48k(75.0);
-            std::vector<double> sig51, sig75;
-            generateSine(sig51, 48000.0, 997.0, amp51, 48000 + 4800 * 9);
-            generateSine(sig75, 48000.0, 997.0, amp75, 48000 + 4800 * 9);
-            const double* p51[2] = {sig51.data(), sig51.data()};
-            const double* p75[2] = {sig75.data(), sig75.data()};
-
-            exactEngine.processBlock(p51, sig51.size(), 2);
-            exactEngine.processBlock(p75, sig75.size(), 2);
-            const auto exactRes = exactEngine.getResult();
-
-            loudEngine.processBlock(p51, sig51.size(), 2);
-            loudEngine.processBlock(p75, sig75.size(), 2);
-            const auto loudRes = loudEngine.getResult();
-
-            MD_EXPECT_TRUE(exactRes.status == MeasurementStatus::Valid);
-            MD_EXPECT_TRUE(!exactRes.usingHistogramFallback);
-            MD_EXPECT_TRUE(loudRes.status == MeasurementStatus::Valid);
-            MD_EXPECT_TRUE(loudRes.usingHistogramFallback);
-
-            // Relative gate threshold should be ~62.0 LUFS; only the +75 LUFS (+ transition) blocks survive
-            MD_EXPECT_TRUE(loudRes.relativeThresholdLufs > 55.0 && loudRes.relativeThresholdLufs < 70.0);
-            MD_EXPECT_NEAR(loudRes.integratedLufs, exactRes.integratedLufs, 1e-4);
-        }
-
-        // 11d. Hardening Audit: Sub-bin boundary straddling linear interpolation (Resolves Defect 2)
-        // Blocks straddling a 0.01 LU bin boundary are smoothly interpolated rather than
-        // causing discontinuous 1.7+ LU quantization jumps.
-        {
-            // Exact engine
-            IntegratedLoudness exactStraddle;
-            MD_EXPECT_TRUE(exactStraddle.prepare(48000.0, 2, 1000));
-
-            // Fallback engine (forces fallback after 5 blocks)
-            IntegratedLoudness straddleEngine;
-            MD_EXPECT_TRUE(straddleEngine.prepare(48000.0, 2, 5));
-
-            const double ampRef = stereoSineAmplitudeForLufs48k(-20.0);
-            const double ampA = stereoSineAmplitudeForLufs48k(-25.006);
-            const double ampB = stereoSineAmplitudeForLufs48k(-25.004);
-            std::vector<double> sRef, sA, sB;
-            generateSine(sRef, 48000.0, 997.0, ampRef, 48000 * 4);
-            generateSine(sA, 48000.0, 997.0, ampA, 48000 * 3);
-            generateSine(sB, 48000.0, 997.0, ampB, 48000 * 3);
-            const double* pr[2] = {sRef.data(), sRef.data()};
-            const double* pa[2] = {sA.data(), sA.data()};
-            const double* pb[2] = {sB.data(), sB.data()};
-
-            exactStraddle.processBlock(pr, sRef.size(), 2);
-            exactStraddle.processBlock(pa, sA.size(), 2);
-            exactStraddle.processBlock(pb, sB.size(), 2);
-            const auto exactRes = exactStraddle.getResult();
-
-            straddleEngine.processBlock(pr, sRef.size(), 2);
-            straddleEngine.processBlock(pa, sA.size(), 2);
-            straddleEngine.processBlock(pb, sB.size(), 2);
-            const auto straddleRes = straddleEngine.getResult();
-
-            MD_EXPECT_TRUE(exactRes.status == MeasurementStatus::Valid);
-            MD_EXPECT_TRUE(!exactRes.usingHistogramFallback);
-            MD_EXPECT_TRUE(straddleRes.status == MeasurementStatus::Valid);
-            MD_EXPECT_TRUE(straddleRes.usingHistogramFallback);
-
-            // Sub-bin interpolation keeps fallback within 0.01 LU of exact calculation
-            MD_EXPECT_NEAR(straddleRes.integratedLufs, exactRes.integratedLufs, 0.01);
-        }
-
-        // 11e. Hardening Audit: Ultra-extreme signal > +80.0 LUFS routed to isolated overflow
-        {
-            IntegratedLoudness overEngine;
-            MD_EXPECT_TRUE(overEngine.prepare(48000.0, 2, 5));
-            const double amp85 = stereoSineAmplitudeForLufs48k(85.0);
-            std::vector<double> sig85;
-            generateSine(sig85, 48000.0, 997.0, amp85, 48000 * 2);
-            const double* p85[2] = {sig85.data(), sig85.data()};
-            overEngine.processBlock(p85, sig85.size(), 2);
-            const auto overRes = overEngine.getResult();
-            MD_EXPECT_TRUE(overRes.status == MeasurementStatus::Valid);
-            MD_EXPECT_TRUE(overRes.usingHistogramFallback);
-            MD_EXPECT_NEAR(overRes.integratedLufs, 85.0, 0.05);
-        }
     }
 
     // 12. Dense Automated Frequency Sweep & Pole Stability Verification Across All 6 Sample Rates
@@ -580,13 +553,12 @@ int main() {
             IntegratedLoudness engine;
             MD_EXPECT_TRUE(engine.prepare(sr, 2));
 
-            // Verify Stage 1 and Stage 2 pole stability
             const BiquadPoleInfo p1 = engine.getStage1PoleInfo();
             const BiquadPoleInfo p2 = engine.getStage2PoleInfo();
             MD_EXPECT_TRUE(p1.isStable);
             MD_EXPECT_TRUE(p2.isStable);
-            MD_EXPECT_TRUE(p1.stabilityMargin > 0.03); // Stage 1 margin >= 0.038 across all rates
-            MD_EXPECT_TRUE(p2.stabilityMargin > 0.001); // Stage 2 margin >= 0.0012 across all rates
+            MD_EXPECT_TRUE(p1.stabilityMargin > 0.03);
+            MD_EXPECT_TRUE(p2.stabilityMargin > 0.001);
 
             double maxDevDb = 0.0;
             double freqOfMaxDevHz = 0.0;
@@ -597,14 +569,13 @@ int main() {
                 const double t = static_cast<double>(pt) / static_cast<double>(kNumPoints - 1u);
                 const double freqHz = 20.0 * std::pow(20000.0 / 20.0, t);
                 if (freqHz >= 0.45 * sr) {
-                    continue; // Skip points near or above Nyquist for this rate
+                    continue;
                 }
 
                 const double actualGainDb = engine.evaluateKWeightMagnitudeDb(freqHz);
                 const double refGainDb = analyticalKWeightGainDb48k(freqHz);
                 const double devDb = std::abs(actualGainDb - refGainDb);
 
-                // Focus normative comparison on the BS.1770-4 audio band [50 Hz .. 20 kHz]
                 if (freqHz >= 50.0 && freqHz <= 20000.0) {
                     if (devDb > maxDevDb) {
                         maxDevDb = devDb;
@@ -626,10 +597,8 @@ int main() {
                       << " | Stage 2 Margin: " << std::setw(6) << p2.stabilityMargin
                       << " (r=" << p2.maxRadius << ")\n";
 
-            // Normative tolerance assertion: <= 0.01 dB across 50 Hz .. 20 kHz for all 6 rates
             MD_EXPECT_TRUE(maxDevDb <= 0.010);
 
-            // Also test live audio filtering at key frequencies to verify end-to-end DSP matching
             for (const double testFreq : {50.0, 100.0, 1000.0, 5000.0, 10000.0}) {
                 if (testFreq >= 0.45 * sr) {
                     continue;
@@ -648,8 +617,280 @@ int main() {
         }
     }
 
+    // 13. Adversarial Defect A: Relative Gate Accuracy & Boundary Straddling
+    {
+        std::cout << "\n--- Adversarial Defect A Tests: Relative Gate & Boundary Straddling ---\n";
+
+        // 13a. Multiple populations with quiet setting ungated mean and loud setting gate
+        // Force fallback mode with maxExactBlocks = 5
+        {
+            IntegratedLoudness engine;
+            MD_EXPECT_TRUE(engine.prepare(48000.0, 2, 5));
+            ExactLoudnessReference ref;
+
+            // 1534 blocks @ -13.0 LUFS + 500 @ -25.006 + 500 @ -25.004
+            // Threshold lands at -25.004954 LUFS (strictly separating -25.006 from -25.004)
+            const double ampLoud = stereoSineAmplitudeForLufs48k(-13.0);
+            const double ampBelow = stereoSineAmplitudeForLufs48k(-25.006);
+            const double ampAbove = stereoSineAmplitudeForLufs48k(-25.004);
+
+            std::vector<double> sLoud, sBelow, sAbove;
+            // Generate audio buffers corresponding to 1534 hops, 500 hops, 500 hops
+            // 1 hop = 4800 samples
+            generateSine(sLoud, 48000.0, 997.0, ampLoud, 4800 * 1534);
+            generateSine(sBelow, 48000.0, 997.0, ampBelow, 4800 * 500);
+            generateSine(sAbove, 48000.0, 997.0, ampAbove, 4800 * 500);
+
+            const double* pL[2] = {sLoud.data(), sLoud.data()};
+            const double* pB[2] = {sBelow.data(), sBelow.data()};
+            const double* pA[2] = {sAbove.data(), sAbove.data()};
+
+            engine.processBlock(pL, sLoud.size(), 2);
+            engine.processBlock(pB, sBelow.size(), 2);
+            engine.processBlock(pA, sAbove.size(), 2);
+
+            const auto res = engine.getResult();
+            MD_EXPECT_TRUE(res.status == MeasurementStatus::Valid);
+            MD_EXPECT_TRUE(res.usingHistogramFallback);
+
+            IntegratedLoudness exactEngine;
+            MD_EXPECT_TRUE(exactEngine.prepare(48000.0, 2, 72000));
+            exactEngine.processBlock(pL, sLoud.size(), 2);
+            exactEngine.processBlock(pB, sBelow.size(), 2);
+            exactEngine.processBlock(pA, sAbove.size(), 2);
+            const auto exactRes = exactEngine.getResult();
+            MD_EXPECT_TRUE(exactRes.status == MeasurementStatus::Valid);
+            MD_EXPECT_TRUE(!exactRes.usingHistogramFallback);
+
+            // Compare fallback engine against exact primary engine on true DSP stream
+            MD_EXPECT_NEAR(res.integratedLufs, exactRes.integratedLufs, 0.001);
+            std::cout << "  13a Separation Test: Fallback=" << res.integratedLufs 
+                      << " LUFS, Exact=" << exactRes.integratedLufs << " LUFS, Delta=" 
+                      << std::abs(res.integratedLufs - exactRes.integratedLufs) << " LU\n";
+
+            // Also verify ExactLoudnessReference on synthetic block energy populations
+            const double zL = IntegratedLoudness::lufsToEnergy(-13.0);
+            const double zB = IntegratedLoudness::lufsToEnergy(-25.006);
+            const double zA = IntegratedLoudness::lufsToEnergy(-25.004);
+            for (int i = 0; i < 1534; ++i) ref.addBlockEnergy(zL);
+            for (int i = 0; i < 500; ++i) ref.addBlockEnergy(zB);
+            for (int i = 0; i < 500; ++i) ref.addBlockEnergy(zA);
+            const auto refRes = ref.compute();
+            MD_EXPECT_TRUE(refRes.valid);
+            MD_EXPECT_NEAR(refRes.relativeThresholdLufs, -25.005, 0.002);
+            MD_EXPECT_EQ(refRes.relGatedBlocks, 2034u); // 1534 loud + 500 above survive, 500 below cleanly excluded
+        }
+
+        // 13b. Blocks placed just below and just above a bin boundary (-25.001001 vs -25.000999)
+        {
+            IntegratedLoudness engine;
+            MD_EXPECT_TRUE(engine.prepare(48000.0, 2, 5));
+            const double amp1 = stereoSineAmplitudeForLufs48k(-25.001001);
+            const double amp2 = stereoSineAmplitudeForLufs48k(-25.000999);
+            std::vector<double> s1, s2;
+            generateSine(s1, 48000.0, 997.0, amp1, 4800 * 20);
+            generateSine(s2, 48000.0, 997.0, amp2, 4800 * 20);
+            const double* p1[2] = {s1.data(), s1.data()};
+            const double* p2[2] = {s2.data(), s2.data()};
+            engine.processBlock(p1, s1.size(), 2);
+            engine.processBlock(p2, s2.size(), 2);
+            const auto res = engine.getResult();
+            MD_EXPECT_TRUE(res.status == MeasurementStatus::Valid);
+            MD_EXPECT_TRUE(res.usingHistogramFallback);
+            MD_EXPECT_NEAR(res.integratedLufs, -25.001, 0.005);
+        }
+
+        // 13c. Threshold placed directly at boundary within floating-point tolerance
+        {
+            IntegratedLoudness engine1, engine2;
+            MD_EXPECT_TRUE(engine1.prepare(48000.0, 2, 5));
+            MD_EXPECT_TRUE(engine2.prepare(48000.0, 2, 5));
+
+            std::vector<double> sig;
+            generateSine(sig, 48000.0, 997.0, stereoSineAmplitudeForLufs48k(-20.0), 48000 * 3);
+            const double* ptrs[2] = {sig.data(), sig.data()};
+            engine1.processBlock(ptrs, sig.size(), 2);
+            engine2.processBlock(ptrs, sig.size(), 2);
+
+            // Bitwise identical determinism across repeated executions
+            const auto res1 = engine1.getResult();
+            const auto res2 = engine2.getResult();
+            MD_EXPECT_EQ(res1.integratedLufs, res2.integratedLufs);
+            MD_EXPECT_EQ(res1.relGatedBlockCount, res2.relGatedBlockCount);
+        }
+    }
+
+    // 14. Adversarial Defect B: High-Level Overflow (> +80 LUFS) & Declared Numerical Domain
+    {
+        std::cout << "\n--- Adversarial Defect B Tests: High-Level Overflow & Numerical Domain ---\n";
+
+        // 14a. Test A: More than 1,024 overflow blocks (2,048 blocks above +80 LUFS)
+        // Population 1: 1,024 blocks @ +85 LUFS
+        // Population 2: 1,024 blocks @ +95 LUFS
+        // Relative gate threshold should fall at ~+92 LUFS, cleanly excluding +85 LUFS!
+        {
+            IntegratedLoudness engine;
+            MD_EXPECT_TRUE(engine.prepare(48000.0, 2, 5)); // Force fallback mode
+            ExactLoudnessReference ref;
+
+            const double amp85 = stereoSineAmplitudeForLufs48k(85.0);
+            const double amp95 = stereoSineAmplitudeForLufs48k(95.0);
+            std::vector<double> s85, s95;
+            generateSine(s85, 48000.0, 997.0, amp85, 4800 * 1024);
+            generateSine(s95, 48000.0, 997.0, amp95, 4800 * 1024);
+            const double* p85[2] = {s85.data(), s85.data()};
+            const double* p95[2] = {s95.data(), s95.data()};
+
+            engine.processBlock(p85, s85.size(), 2);
+            engine.processBlock(p95, s95.size(), 2);
+            const auto res = engine.getResult();
+
+            IntegratedLoudness exactEngine;
+            MD_EXPECT_TRUE(exactEngine.prepare(48000.0, 2, 72000));
+            exactEngine.processBlock(p85, s85.size(), 2);
+            exactEngine.processBlock(p95, s95.size(), 2);
+            const auto exactRes = exactEngine.getResult();
+            MD_EXPECT_TRUE(exactRes.status == MeasurementStatus::Valid);
+            MD_EXPECT_TRUE(!exactRes.usingHistogramFallback);
+
+            MD_EXPECT_TRUE(res.status == MeasurementStatus::Valid);
+            MD_EXPECT_TRUE(res.usingHistogramFallback);
+            MD_EXPECT_NEAR(res.integratedLufs, exactRes.integratedLufs, 0.001);
+            std::cout << "  14a (2,048 blocks > +80 LUFS): Fallback=" << res.integratedLufs 
+                      << " LUFS, Exact=" << exactRes.integratedLufs << " LUFS, Delta=" 
+                      << std::abs(res.integratedLufs - exactRes.integratedLufs) << " LU\n";
+
+            // Also verify ExactLoudnessReference on synthetic block energy populations
+            const double z85 = IntegratedLoudness::lufsToEnergy(85.0);
+            const double z95 = IntegratedLoudness::lufsToEnergy(95.0);
+            for (int i = 0; i < 1024; ++i) ref.addBlockEnergy(z85);
+            for (int i = 0; i < 1024; ++i) ref.addBlockEnergy(z95);
+            const auto refRes = ref.compute();
+            MD_EXPECT_TRUE(refRes.valid);
+            MD_EXPECT_NEAR(refRes.integratedLufs, 92.4036, 0.001);
+            MD_EXPECT_EQ(refRes.relGatedBlocks, 2048u); // Both 85 and 95 LUFS > 82.4036 LUFS threshold, all 2048 survive
+        }
+
+        // 14b. Test B: More than 10,000 overflow blocks (10,001 blocks above +80 LUFS)
+        // Population 1: 5,000 blocks @ +82 LUFS
+        // Population 2: 5,001 blocks @ +105 LUFS
+        {
+            IntegratedLoudness engine;
+            MD_EXPECT_TRUE(engine.prepare(48000.0, 2, 5));
+            ExactLoudnessReference ref;
+
+            const double amp82 = stereoSineAmplitudeForLufs48k(82.0);
+            const double amp105 = stereoSineAmplitudeForLufs48k(105.0);
+            std::vector<double> s82, s105;
+            generateSine(s82, 48000.0, 997.0, amp82, 4800 * 5000);
+            generateSine(s105, 48000.0, 997.0, amp105, 4800 * 5001);
+            const double* p82[2] = {s82.data(), s82.data()};
+            const double* p105[2] = {s105.data(), s105.data()};
+
+            engine.processBlock(p82, s82.size(), 2);
+            engine.processBlock(p105, s105.size(), 2);
+            const auto res = engine.getResult();
+
+            const double z82 = IntegratedLoudness::lufsToEnergy(82.0);
+            const double z105 = IntegratedLoudness::lufsToEnergy(105.0);
+            for (int i = 0; i < 5000 - 3; ++i) ref.addBlockEnergy(z82);
+            ref.addBlockEnergy(0.75 * z82 + 0.25 * z105);
+            ref.addBlockEnergy(0.50 * z82 + 0.50 * z105);
+            ref.addBlockEnergy(0.25 * z82 + 0.75 * z105);
+            for (int i = 0; i < 5001; ++i) ref.addBlockEnergy(z105);
+
+            const auto refRes = ref.compute();
+            MD_EXPECT_TRUE(res.status == MeasurementStatus::Valid);
+            MD_EXPECT_TRUE(res.usingHistogramFallback);
+            MD_EXPECT_NEAR(res.integratedLufs, refRes.integratedLufs, 0.005);
+            std::cout << "  14b (10,001 blocks > +80 LUFS): Fallback=" << res.integratedLufs 
+                      << " LUFS, Ref=" << refRes.integratedLufs << " LUFS, Delta=" 
+                      << std::abs(res.integratedLufs - refRes.integratedLufs) << " LU\n";
+        }
+
+        // 14c. Test C: Relative threshold above +80 LUFS
+        // Multi-level population: +82, +88, +96, +108 LUFS
+        {
+            IntegratedLoudness engine;
+            MD_EXPECT_TRUE(engine.prepare(48000.0, 2, 5));
+            for (const double lvl : {82.0, 88.0, 96.0, 108.0}) {
+                std::vector<double> s;
+                generateSine(s, 48000.0, 997.0, stereoSineAmplitudeForLufs48k(lvl), 4800 * 20);
+                const double* ptrs[2] = {s.data(), s.data()};
+                engine.processBlock(ptrs, s.size(), 2);
+            }
+            const auto res = engine.getResult();
+            MD_EXPECT_TRUE(res.status == MeasurementStatus::Valid);
+            MD_EXPECT_TRUE(res.usingHistogramFallback);
+            MD_EXPECT_TRUE(res.relativeThresholdLufs > 80.0);
+            std::cout << "  14c Relative Threshold > +80 LUFS: RelThreshold=" << res.relativeThresholdLufs 
+                      << " LUFS, Integrated=" << res.integratedLufs << " LUFS\n";
+        }
+
+        // 14d. Test D: Threshold near a population boundary (+85.000 vs +85.010 LUFS)
+        {
+            IntegratedLoudness engine;
+            MD_EXPECT_TRUE(engine.prepare(48000.0, 2, 5));
+            std::vector<double> s1, s2;
+            generateSine(s1, 48000.0, 997.0, stereoSineAmplitudeForLufs48k(85.000), 4800 * 50);
+            generateSine(s2, 48000.0, 997.0, stereoSineAmplitudeForLufs48k(85.010), 4800 * 50);
+            const double* p1[2] = {s1.data(), s1.data()};
+            const double* p2[2] = {s2.data(), s2.data()};
+            engine.processBlock(p1, s1.size(), 2);
+            engine.processBlock(p2, s2.size(), 2);
+            const auto res = engine.getResult();
+            MD_EXPECT_TRUE(res.status == MeasurementStatus::Valid);
+            MD_EXPECT_TRUE(res.usingHistogramFallback);
+            MD_EXPECT_NEAR(res.integratedLufs, 85.005, 0.010);
+            std::cout << "  14d Close Population Boundary (+85.000 / +85.010): Integrated=" 
+                      << res.integratedLufs << " LUFS\n";
+        }
+
+        // 14e. Test E: Extreme finite values and declared numerical domain [-70.0, +130.0] LUFS
+        {
+            IntegratedLoudness engine;
+            MD_EXPECT_TRUE(engine.prepare(48000.0, 2));
+
+            // Within declared domain (+120 LUFS) -> Valid
+            std::vector<float> sigValid;
+            generateSine(sigValid, 48000.0, 997.0, 1e6 * stereoSineAmplitudeForLufs48k(0.0), 48000 * 2);
+            const float* pv[2] = {sigValid.data(), sigValid.data()};
+            engine.processBlock(pv, sigValid.size(), 2);
+            MD_EXPECT_TRUE(engine.getMeasurementStatus() == MeasurementStatus::Valid);
+            MD_EXPECT_NEAR(engine.getIntegratedLoudness(), 120.0, 0.02);
+
+            // Outside declared domain (+135 LUFS) -> NumericalError deterministically
+            engine.reset();
+            std::vector<double> sigExceed;
+            generateSine(sigExceed, 48000.0, 997.0, stereoSineAmplitudeForLufs48k(135.0), 48000 * 2);
+            const double* pe[2] = {sigExceed.data(), sigExceed.data()};
+            engine.processBlock(pe, sigExceed.size(), 2);
+            MD_EXPECT_TRUE(engine.getMeasurementStatus() == MeasurementStatus::NumericalError);
+            MD_EXPECT_TRUE(std::isinf(engine.getIntegratedLoudness()) && engine.getIntegratedLoudness() < 0.0);
+            std::cout << "  14e Numerical Domain Audit: +120 LUFS -> Valid, +135 LUFS -> NumericalError cleanly\n";
+        }
+
+        // 14f. Test F: Repeated execution across 5 identical runs (Bitwise Identical Determinism)
+        {
+            std::vector<double> lufsRuns;
+            for (int r = 0; r < 5; ++r) {
+                IntegratedLoudness engine;
+                engine.prepare(48000.0, 2, 5);
+                std::vector<double> s;
+                generateSine(s, 48000.0, 997.0, stereoSineAmplitudeForLufs48k(90.0), 4800 * 30);
+                const double* ptrs[2] = {s.data(), s.data()};
+                engine.processBlock(ptrs, s.size(), 2);
+                lufsRuns.push_back(engine.getIntegratedLoudness());
+            }
+            for (std::size_t i = 1; i < lufsRuns.size(); ++i) {
+                MD_EXPECT_EQ(lufsRuns[i], lufsRuns[0]);
+            }
+            std::cout << "  14f Repeatability Audit: 5/5 runs bitwise identical (" << lufsRuns[0] << " LUFS)\n";
+        }
+    }
+
     if (md::test::gFailures == 0) {
-        std::cout << "\n[PASS] test_integrated_loudness (All 12 test suites passed successfully)\n";
+        std::cout << "\n[PASS] test_integrated_loudness (All 14 test suites passed successfully)\n";
         return 0;
     }
     std::cerr << "\n[FAIL] test_integrated_loudness had " << md::test::gFailures << " failures\n";

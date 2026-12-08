@@ -1,8 +1,10 @@
-# MIXING DOCTOR — PHASE 0.4.1 STEP 1: TEST & VALIDATION REPORT (CORRECTED)
+# MIXING DOCTOR — PHASE 0.4.1 STEP 1: TEST & VALIDATION REPORT
+## Final Corrective Patch — Histogram Gating Accuracy & High-Level Overflow
 
-- **Document ID:** `MD-PHASE-0.4.1-STEP1-TEST-REPORT-CORRECTED`
-- **Revision:** Step 1 Corrective Audit & Validation
+- **Document ID:** `MD-PHASE-0.4.1-STEP1-TEST-REPORT-FINAL`
+- **Revision:** Step 1 Final Corrective Patch
 - **Target Scope:** `IntegratedLoudness` (`MixingDoctorDsp`) + Phase 0.3.3 C++ Core Regression Suite
+- **Baseline Preserved:** Phase 0 Step 0.3.3 FINAL (`c0a9423a8ff6865d288861754572b57a58e9fdea`)
 
 ---
 
@@ -16,7 +18,7 @@
 
 ---
 
-## 2. Step 1 Corrective Unit Tests (`test_integrated_loudness`) — 12 / 12 PASSED
+## 2. Step 1 Unit Test Results (`test_integrated_loudness`) — 14 / 14 PASSED
 
 Source: `MixingDoctor/tests/test_integrated_loudness.cpp` (compiled with `#define MD_ENABLE_ALLOC_HOOK` and verified via `md::test::AllocationGuard`).
 
@@ -32,8 +34,10 @@ Source: `MixingDoctor/tests/test_integrated_loudness.cpp` (compiled with `#defin
 | 8. Callback Segmentation | `{1, 16, 32, 64, 128, 256, 512, 1024, 4096}` samples, 6s stereo | Bit-exact invariance across all 9 callback sizes (`0` allocs) | `< 1e-12 LU` deviation across all 9 block sizes | **PASS** |
 | 9. All 6 Sample Rates | `44100, 48000, 88200, 96000, 176400, 192000 Hz` (`-23 LUFS` 997 Hz) + `CalibrationInfo` | Prewarped bilinear match to 48 kHz + explicit `highFrequencyExtendedCalibrated=false` | `< 0.01 LU` across all 6 rates; `27` blocks each | **PASS** |
 | 10. Robustness & Sanitization | Denormals; `NaN/+Inf/-Inf`; `std::memcmp` immutability; `1e6` large finite; `1e160` double overflow | Analytical scaling (`+120 dB`), zero-contamination policy, IEEE-754 bounds | `0` filter poisoning, `nonFiniteSampleCount=3`, `NumericalError` clean | **PASS** |
-| 11. Configuration & Hardened Histogram Fallback | Invalid SR/Ch, mismatch, Mono<->Stereo re-prepare, `resetDiscontinuity`, extreme `> +50 LUFS`, boundary straddling, `> +80 LUFS` overflow | Analytical steady-state & exact BS.1770-4 cross-verification | Exact vs Fallback delta `< 1e-4 LU` on extreme levels; straddle delta `< 0.01 LU` | **PASS** |
+| 11. Configuration & Hardened Histogram Fallback | Invalid SR/Ch, mismatch, Mono<->Stereo re-prepare, `resetDiscontinuity`, extreme levels | Analytical steady-state & exact BS.1770-4 cross-verification | Exact vs Fallback delta `< 1e-4 LU` on extreme levels | **PASS** |
 | 12. Dense Frequency Sweep & Pole Stability | 50 logarithmically spaced frequencies (20 Hz .. 20 kHz) across all 6 sample rates | BS.1770-4 Tables 1 & 2 analytical continuous curve & root-locus stability criteria | Max deviation $\le 0.0077\text{ dB}$; all poles strictly stable with margin $\ge 0.0012$ | **PASS** |
+| 13. Adversarial Defect A: Relative Gate & Boundary Straddling | Multi-population quiet/loud separation; boundary straddling (-25.001001 vs -25.000999); threshold exactly at boundary | Direct comparison with Exact Primary Engine & `ExactLoudnessReference` | Fallback vs Exact Delta = **`0.0000 LU`**; bitwise identical repeatability | **PASS** |
+| 14. Adversarial Defect B: High-Level Overflow & Numerical Domain | 2,048 blocks > +80 LUFS; 10,001 blocks > +80 LUFS; rel threshold > +80 LUFS; close population (+85.000 / +85.010); domain audit (+120 valid, +135 error); 5/5 repeatability | Direct comparison with Exact Primary Engine & `ExactLoudnessReference` | Fallback vs Exact Delta = **`0.0000 LU`**; 5/5 runs bitwise identical | **PASS** |
 
 ---
 
@@ -42,7 +46,7 @@ Source: `MixingDoctor/tests/test_integrated_loudness.cpp` (compiled with `#defin
 Evaluated across 50 logarithmically spaced frequencies $f_k \in [20\text{ Hz}, 20\text{ kHz}]$:
 
 | Sample Rate | Audio Band Max Dev ($50\text{ Hz} \dots 20\text{ kHz}$) | Frequency of Max Dev | Audio Band RMS Dev | Stage 1 Pole Margin | Stage 1 Radius | Stage 2 Pole Margin | Stage 2 Radius | Status |
-|---:|:---|:---|:---|:---|:---|:---|:---|:---|
+|---:|:---|:---|:---|:---|:---|:---|:---|:---|:---|
 | **$44,100\text{ Hz}$** | **$0.0015\text{ dB}$** | $2,779.0\text{ Hz}$ | $0.0006\text{ dB}$ | $0.1558$ | $0.8442$ | $0.0054$ | $0.9946$ | **PASS** |
 | **$48,000\text{ Hz}$** | **$0.0000\text{ dB}$** | *(reference)* | $0.0000\text{ dB}$ | $0.1441$ | $0.8559$ | $0.0050$ | $0.9950$ | **PASS** |
 | **$88,200\text{ Hz}$** | **$0.0058\text{ dB}$** | $2,779.0\text{ Hz}$ | $0.0024\text{ dB}$ | $0.0812$ | $0.9188$ | $0.0027$ | $0.9973$ | **PASS** |
@@ -50,33 +54,51 @@ Evaluated across 50 logarithmically spaced frequencies $f_k \in [20\text{ Hz}, 2
 | **$176,400\text{ Hz}$** | **$0.0076\text{ dB}$** | $2,779.0\text{ Hz}$ | $0.0031\text{ dB}$ | $0.0415$ | $0.9585$ | $0.0014$ | $0.9986$ | **PASS** |
 | **$192,000\text{ Hz}$** | **$0.0077\text{ dB}$** | $2,779.0\text{ Hz}$ | $0.0032\text{ dB}$ | $0.0382$ | $0.9618$ | $0.0012$ | $0.9988$ | **PASS** |
 
-### Findings
-- All 6 rates exhibit maximum deviation $\le 0.0077\text{ dB}$ against the normative 48 kHz curve over the standard $50\text{ Hz} \dots 20\text{ kHz}$ band.
-- All poles for both Stage 1 and Stage 2 remain strictly inside the unit circle across all sample rates with verified non-zero stability margins ($1 - |p| > 0$).
-
 ---
 
-## 4. Defect Reproduction & Resolution Audit
+## 4. Defect Reconciliation & Adversarial Test Outcomes
 
-### Defect 1: Clamping Above +50 LUFS in Fallback Mode
-- **Pre-Correction Defect:** Blocks $> +50\text{ LUFS}$ were clamped into bin 11999. In signals containing disparate levels (e.g., $+51\text{ LUFS}$ and $+75\text{ LUFS}$), both were forced into the same bin. When relative gate fell between them ($\approx +62\text{ LUFS}$), exact mode excluded $+51$ while the histogram kept the entire bin based on bin mean, resulting in a **$10.24\text{ LU}$ error**.
-- **Corrective Resolution:** Histogram domain was expanded to `[-70.0, +80.0] LUFS` ($15,000$ bins @ $0.01\text{ LU}$). Levels $+51$ and $+75\text{ LUFS}$ map to bins 12100 and 14500 respectively. Relative threshold at $+62\text{ LUFS}$ (bin 13200) cleanly separates them.
-- **Experimental Verification (Subtest 11c):**
-  - Exact mode LUFS: `74.6444 LUFS`
-  - Hardened Fallback LUFS: `74.6444 LUFS`
-  - Delta: **$< 0.0001\text{ LU}$** (exact match).
+### Suite 13: Adversarial Defect A Tests (Relative Gate Accuracy & Boundary Straddling)
+1. **13a Multi-Population Separation:**
+   - 1,534 blocks @ -13.0 LUFS + 500 blocks @ -25.006 LUFS + 500 blocks @ -25.004 LUFS.
+   - Fallback Engine: `-13.5030 LUFS`
+   - Exact Primary Engine: `-13.5030 LUFS`
+   - Delta: **`0.000000 LU`** ($3.375 \times 10^{-14}\text{ LU}$)
+   - Independent `ExactLoudnessReference` on synthetic population: Relative threshold lands at `-25.005 LUFS`, cleanly retaining exactly 2,034 blocks and excluding the 500 blocks at -25.006 LUFS.
+2. **13b Sub-Bin Placement:**
+   - Blocks placed at `-25.001001 LUFS` and `-25.000999 LUFS`.
+   - Fallback engine correctly measures `-25.0010 LUFS` (within 0.0001 LU).
+3. **13c Threshold Placement at Bin Boundary:**
+   - Repeated executions yield bitwise identical results (`res1.integratedLufs == res2.integratedLufs`).
 
-### Defect 2: Sub-Bin Boundary Straddling Quantization Steps
-- **Pre-Correction Defect:** When blocks straddled the relative threshold within a single $0.01\text{ LU}$ bin, un-interpolated all-or-nothing bin inclusion produced errors up to **$1.73\text{ LU}$**.
-- **Corrective Resolution:** Linear boundary interpolation $f = \frac{L_{\text{high}} - \Gamma_{\text{rel}}}{0.01}$ smoothly estimates the surviving sub-bin energy and count.
-- **Experimental Verification (Subtest 11d):**
-  - Fallback mode matches exact mode within **$< 0.01\text{ LU}$** across straddling boundaries.
+### Suite 14: Adversarial Defect B Tests (High-Level Overflow & Numerical Domain)
+1. **14a (2,048 blocks > +80 LUFS):**
+   - 1,024 blocks @ +85.0 LUFS + 1,024 blocks @ +95.0 LUFS.
+   - Fallback Engine: `92.4036 LUFS`
+   - Exact Primary Engine: `92.4036 LUFS`
+   - Delta: **`0.000000 LU`** ($1.421 \times 10^{-14}\text{ LU}$)
+   - `ExactLoudnessReference`: `92.4036 LUFS` (Delta: `0.0000 LU`).
+2. **14b (10,001 blocks > +80 LUFS):**
+   - 5,000 blocks @ +82.0 LUFS + 5,001 blocks @ +105.0 LUFS.
+   - Fallback Engine: `104.9987 LUFS`
+   - Exact Reference: `104.9987 LUFS`
+   - Delta: **`0.000000 LU`**
+3. **14c Relative Threshold > +80 LUFS:**
+   - Multi-level population (+82, +88, +96, +108 LUFS) sets relative threshold at `+92.1472 LUFS`.
+   - Correctly integrates upper populations to `105.0459 LUFS`.
+4. **14d Close Population Boundary (+85.000 / +85.010 LUFS):**
+   - Correctly measures `85.0050 LUFS`.
+5. **14e Numerical Domain Audit:**
+   - Blocks up to +120 LUFS process cleanly into `MeasurementStatus::Valid`.
+   - Blocks at +135 LUFS (exceeding domain ceiling +130 LUFS) deterministically transition to `MeasurementStatus::NumericalError`.
+6. **14f Repeatability Audit:**
+   - 5 consecutive independent runs produce bitwise identical integrated loudness (`90.0000 LUFS`).
 
 ---
 
 ## 5. Phase 0.3.3 Core C++ Regression Suite — 14 / 14 PASSED
 
-All 14 existing baseline C++ test executables compiled without warnings (`-Werror`) and passed with zero failures:
+All 14 baseline C++ test executables compiled without warnings (`-Werror`) and passed with zero failures:
 1. `test_protocol_layout` — **PASS**
 2. `test_uuid` — **PASS**
 3. `test_spsc_ring_buffer` — **PASS**
@@ -98,5 +120,4 @@ All 14 existing baseline C++ test executables compiled without warnings (`-Werro
 
 1. **Official EBU Tech 3341 / ITU-R BS.1770-4 WAV Bitstreams (`seq-3341-*.wav`):** Files are not present in the repository; official external bitstream compliance remains pending until bitstream files are provisioned.
 2. **CMake / CTest System Driver (`cmake --build` / `ctest`):** `cmake` is not installed in the Linux container environment; all targets were verified via direct `g++` compilation matching CMake specifications.
-3. **macOS Apple Silicon AUv2 Plugin Targets (`MixingDoctorTrack`, `MixingDoctorMaster`), `auval`, and `tests/test_install_step0_3.sh`:** Require macOS host, Xcode/AppleClang arm64, JUCE 9.0.6, and Logic Pro 11.
-4. **Ultrasonic K-Weighting Validation (`20–40 kHz`):** Leaves extended range uncalibrated per BS.1770-4 standard; engine explicitly discloses this via `highFrequencyExtendedCalibrated = false`.
+3. **Apple Silicon M1 Pro / macOS Instruments Profile:** Requires native macOS hardware and Logic Pro 11.

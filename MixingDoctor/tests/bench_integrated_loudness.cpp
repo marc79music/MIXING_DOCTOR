@@ -193,7 +193,7 @@ void runGetResultBenchmarks() {
         {"1 minute    ", 60, 72000, "Exact (597 blocks)"},
         {"10 minutes  ", 600, 72000, "Exact (5,997 blocks)"},
         {"2 hours     ", 7200, 72000, "Exact (71,997 blocks)"},
-        {"Continuous  ", 7200, 1000, "Fallback (15k bins + overflow)"}
+        {"Continuous  ", 7200, 1000, "Fallback (200k bins unified)"}
     };
 
     std::cout << std::left

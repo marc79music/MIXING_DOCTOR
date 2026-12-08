@@ -11,8 +11,8 @@
    - `TrackRuntime` and `MasterRuntime` will each own one `md::dsp::IntegratedLoudness` instance alongside `BasicAnalyzer` (protected by existing `dspMutex_` under the established lock hierarchy `lifecycleMutex_ -> workerLifecycleMutex_ -> dspMutex_ -> snapshotMutex_`).
    - **Zero** `IntegratedLoudness` calls occur inside `tapAudioFloat()` / `tapAudioDouble()` or JUCE `processBlock()` / `processBlockBypassed()`.
    - Zero `std::chrono::steady_clock::now()`, zero mutexes, and zero allocations are added to the audio callback.
-2. **Lifecycle Synchronization:**
-   - Inside `TrackRuntime::prepare()` / `MasterRuntime::prepare()`: call `integratedLoudness_.prepare(sampleRate_, numChannels_)` under `dspMutex_` after `disableAudioGateAndWaitForProducers()`.
+2. **Lifecycle Synchronization & Preallocation:**
+   - Inside `TrackRuntime::prepare()` / `MasterRuntime::prepare()`: call `integratedLoudness_.prepare(sampleRate_, numChannels_)` under `dspMutex_` after `disableAudioGateAndWaitForProducers()`. Preallocates 5.13 MiB (exact buffer + 200,000-bin histogram) once during initialization; 0 B allocated subsequently.
    - Inside `TrackRuntime::release()` / `MasterRuntime::release()`: call `integratedLoudness_.reset()`.
 
 ---
