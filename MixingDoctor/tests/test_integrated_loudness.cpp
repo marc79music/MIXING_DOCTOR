@@ -2,11 +2,13 @@
 #include "dsp/IntegratedLoudness.hpp"
 #include "TestHarness.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <numbers>
@@ -15,6 +17,7 @@
 
 namespace {
 
+using md::dsp::BiquadPoleInfo;
 using md::dsp::IntegratedLoudness;
 using md::dsp::IntegratedLoudnessResult;
 using md::dsp::LoudnessCalibrationInfo;
@@ -46,8 +49,6 @@ double analyticalKWeightGainDb48k(double freqHz) noexcept {
 // Analytical amplitude for a stereo 997 Hz sine to yield exact `targetLufs` @ 48 kHz
 double stereoSineAmplitudeForLufs48k(double targetLufs, double freqHz = 997.0) noexcept {
     const double kGainDb = analyticalKWeightGainDb48k(freqHz);
-    // 2 channels each with mean-square = A^2 / 2 => sum(G_c * z_c) = A^2 * 10^(kGainDb/10)
-    // L = -0.691 + 10*log10(A^2) + kGainDb => A = 10^((L + 0.691 - kGainDb) / 20)
     return std::pow(10.0, (targetLufs + 0.691 - kGainDb) / 20.0);
 }
 
@@ -139,7 +140,6 @@ int main() {
 
     // 3. 1 kHz & 997 Hz constant-amplitude sine + multi-frequency K-weighting curve verification
     {
-        // Unit amplitude 0 dBFS stereo 997 Hz sine @ 48 kHz -> ~0.000 LUFS
         IntegratedLoudness engine;
         MD_EXPECT_TRUE(engine.prepare(48000.0, 2));
         std::vector<float> sig;
@@ -159,7 +159,6 @@ int main() {
             engine.reset();
             const double amp = 0.25;
             generateSine(sig, 48000.0, testFreq, amp, 48000 * 4);
-            // Skip first 1.0 s transient in separate warm-up? Here full 4 s matches steady-state within < 0.02 LU
             feedPlanarFloat(engine, sig, &sig, 512);
             const double expectedLufs =
                 -0.691 + 10.0 * std::log10(amp * amp) + analyticalKWeightGainDb48k(testFreq);
@@ -211,7 +210,6 @@ int main() {
         MD_EXPECT_NEAR(lufsStereo - lufsMono, 10.0 * std::log10(2.0), 1e-4);
 
         // Asymmetric stereo: L = -20 dB ref, R = 0.25 * L (-12.04 dB rel to L)
-        // Energy sum ratio = (1 + 1/16) / 2 = 17/32 relative to equal stereo
         std::vector<float> sineR(sine.size());
         for (std::size_t i = 0; i < sine.size(); ++i) {
             sineR[i] = 0.25f * sine[i];
@@ -275,7 +273,6 @@ int main() {
         MD_EXPECT_NEAR(res.integratedLufs, -23.0643, 0.01);
 
         // Two-level signal with both levels surviving relative gate (-20 LUFS for 5s, -26 LUFS for 5s)
-        // Energy-domain average != arithmetic average (-23.0)
         engine.reset();
         const double amp20 = stereoSineAmplitudeForLufs48k(-20.0, 997.0);
         const double amp26 = stereoSineAmplitudeForLufs48k(-26.0, 997.0);
@@ -290,7 +287,6 @@ int main() {
         const double* p26[2] = {s26.data(), s26.data()};
         engine.processBlock(p20, s20.size(), 2);
         engine.processBlock(p26, s26.size(), 2);
-        // Almost all 97 blocks (47 @ -20, 47 @ -26, 3 transition blocks) -> energy mean ~ -22.02 LUFS
         const double p20e = IntegratedLoudness::lufsToEnergy(-20.0);
         const double p26e = IntegratedLoudness::lufsToEnergy(-26.0);
         const double approxEqualWeight = IntegratedLoudness::energyToLufs(
@@ -347,6 +343,10 @@ int main() {
             MD_EXPECT_EQ(cal.validatedBandMaxHz, 20000.0);
             MD_EXPECT_TRUE(!cal.highFrequencyExtendedCalibrated);
             MD_EXPECT_TRUE(cal.hasExtendedHighFrequencyRange == (sr > 48000.0));
+            MD_EXPECT_EQ(cal.histogramMinLufs, -70.0);
+            MD_EXPECT_EQ(cal.histogramMaxLufs, 80.0);
+            MD_EXPECT_EQ(cal.histogramBinWidthLu, 0.01);
+            MD_EXPECT_EQ(cal.maxOverflowExactBlocks, 1024u);
 
             const std::size_t frames = static_cast<std::size_t>(std::llround(sr * 3.0));
             std::vector<double> sig;
@@ -356,7 +356,6 @@ int main() {
             const auto res = engine.getResult();
             MD_EXPECT_TRUE(res.status == MeasurementStatus::Valid);
             MD_EXPECT_EQ(res.totalBlocks400ms, 27u);
-            // Within 0.01 LU of 48 kHz calibration across all 6 sample rates
             MD_EXPECT_NEAR(res.integratedLufs, -23.0, 0.01);
         }
     }
@@ -387,7 +386,6 @@ int main() {
         const std::vector<float> refR = bufR;
         const float* ptrs[2] = {bufL.data(), bufR.data()};
         engine.processBlock(ptrs, bufL.size(), 2);
-        // Verify input buffers were bit-for-bit untouched
         MD_EXPECT_EQ(std::memcmp(refL.data(), bufL.data(), refL.size() * sizeof(float)), 0);
         MD_EXPECT_EQ(std::memcmp(refR.data(), bufR.data(), refR.size() * sizeof(float)), 0);
 
@@ -421,7 +419,7 @@ int main() {
         MD_EXPECT_TRUE(engine.getMeasurementStatus() == MeasurementStatus::NoMeasurementYet);
     }
 
-    // 11. Invalid configuration, reconfiguration, resetDiscontinuity, long-stream histogram fallback
+    // 11. Configuration, Reconfiguration, Discontinuity, and Hardened Fallback Histogram Audits
     {
         IntegratedLoudness engine;
         MD_EXPECT_TRUE(engine.getMeasurementStatus() == MeasurementStatus::InvalidConfiguration);
@@ -435,7 +433,6 @@ int main() {
         MD_EXPECT_TRUE(engine.prepare(48000.0, 2));
         std::vector<float> sig;
         generateSine(sig, 48000.0, 997.0, stereoSineAmplitudeForLufs48k(-23.0), 48000 * 2);
-        // Mismatched channel count -> InvalidConfiguration
         const float* monoPtrs[1] = {sig.data()};
         engine.processBlock(monoPtrs, 512, 1);
         MD_EXPECT_TRUE(engine.getMeasurementStatus() == MeasurementStatus::InvalidConfiguration);
@@ -447,7 +444,7 @@ int main() {
         MD_EXPECT_TRUE(engine.getMeasurementStatus() == MeasurementStatus::Valid);
         MD_EXPECT_NEAR(engine.getIntegratedLoudness(), -26.0103, 0.01);
 
-        // Test long continuous stream exceeding maxExactBlocks (maxExactBlocks = 50 -> 15 s stream = 147 blocks)
+        // 11a. Long continuous stream exceeding maxExactBlocks (maxExactBlocks = 50 -> 15 s stream = 147 blocks)
         IntegratedLoudness histEngine;
         MD_EXPECT_TRUE(histEngine.prepare(48000.0, 2, 50));
         std::vector<double> longSig;
@@ -466,20 +463,195 @@ int main() {
         MD_EXPECT_EQ(histRes.absGatedBlockCount, 147u);
         MD_EXPECT_NEAR(histRes.integratedLufs, -18.5, 0.01);
 
-        // Test resetDiscontinuity(): preserves committed programme loudness while resetting sliding window
+        // 11b. Test resetDiscontinuity(): preserves committed programme loudness while resetting sliding window
         const uint64_t blocksBefore = histEngine.getResult().absGatedBlockCount;
         histEngine.resetDiscontinuity();
         MD_EXPECT_EQ(histEngine.getResult().absGatedBlockCount, blocksBefore);
         MD_EXPECT_NEAR(histEngine.getIntegratedLoudness(), -18.5, 0.01);
-        // Feeding 200 ms (< 400 ms) after resetDiscontinuity adds 0 new 400 ms blocks
         const double* shortLongPtrs[2] = {longSig.data(), longSig.data()};
         histEngine.processBlock(shortLongPtrs, 9600, 2);
         MD_EXPECT_EQ(histEngine.getResult().absGatedBlockCount, blocksBefore);
+
+        // 11c. Hardening Audit: Extreme signal > +50 LUFS in fallback mode (Resolves Defect 1)
+        // With maxExactBlocks = 5, feed 10 blocks @ +51 LUFS and 10 blocks @ +75 LUFS.
+        // In the old implementation with clamping at +50 LUFS, both fell into bin 11999 causing 10+ LU error!
+        // In the hardened implementation with [-70.0, +80.0] LUFS domain, they occupy distinct bins
+        // and relative gate at ~62 LUFS cleanly drops +51 and retains +75.
+        {
+            // Exact engine (unbounded exact mode)
+            IntegratedLoudness exactEngine;
+            MD_EXPECT_TRUE(exactEngine.prepare(48000.0, 2, 1000));
+
+            // Fallback engine (forces histogram fallback after 5 blocks)
+            IntegratedLoudness loudEngine;
+            MD_EXPECT_TRUE(loudEngine.prepare(48000.0, 2, 5));
+
+            const double amp51 = stereoSineAmplitudeForLufs48k(51.0);
+            const double amp75 = stereoSineAmplitudeForLufs48k(75.0);
+            std::vector<double> sig51, sig75;
+            generateSine(sig51, 48000.0, 997.0, amp51, 48000 + 4800 * 9);
+            generateSine(sig75, 48000.0, 997.0, amp75, 48000 + 4800 * 9);
+            const double* p51[2] = {sig51.data(), sig51.data()};
+            const double* p75[2] = {sig75.data(), sig75.data()};
+
+            exactEngine.processBlock(p51, sig51.size(), 2);
+            exactEngine.processBlock(p75, sig75.size(), 2);
+            const auto exactRes = exactEngine.getResult();
+
+            loudEngine.processBlock(p51, sig51.size(), 2);
+            loudEngine.processBlock(p75, sig75.size(), 2);
+            const auto loudRes = loudEngine.getResult();
+
+            MD_EXPECT_TRUE(exactRes.status == MeasurementStatus::Valid);
+            MD_EXPECT_TRUE(!exactRes.usingHistogramFallback);
+            MD_EXPECT_TRUE(loudRes.status == MeasurementStatus::Valid);
+            MD_EXPECT_TRUE(loudRes.usingHistogramFallback);
+
+            // Relative gate threshold should be ~62.0 LUFS; only the +75 LUFS (+ transition) blocks survive
+            MD_EXPECT_TRUE(loudRes.relativeThresholdLufs > 55.0 && loudRes.relativeThresholdLufs < 70.0);
+            MD_EXPECT_NEAR(loudRes.integratedLufs, exactRes.integratedLufs, 1e-4);
+        }
+
+        // 11d. Hardening Audit: Sub-bin boundary straddling linear interpolation (Resolves Defect 2)
+        // Blocks straddling a 0.01 LU bin boundary are smoothly interpolated rather than
+        // causing discontinuous 1.7+ LU quantization jumps.
+        {
+            // Exact engine
+            IntegratedLoudness exactStraddle;
+            MD_EXPECT_TRUE(exactStraddle.prepare(48000.0, 2, 1000));
+
+            // Fallback engine (forces fallback after 5 blocks)
+            IntegratedLoudness straddleEngine;
+            MD_EXPECT_TRUE(straddleEngine.prepare(48000.0, 2, 5));
+
+            const double ampRef = stereoSineAmplitudeForLufs48k(-20.0);
+            const double ampA = stereoSineAmplitudeForLufs48k(-25.006);
+            const double ampB = stereoSineAmplitudeForLufs48k(-25.004);
+            std::vector<double> sRef, sA, sB;
+            generateSine(sRef, 48000.0, 997.0, ampRef, 48000 * 4);
+            generateSine(sA, 48000.0, 997.0, ampA, 48000 * 3);
+            generateSine(sB, 48000.0, 997.0, ampB, 48000 * 3);
+            const double* pr[2] = {sRef.data(), sRef.data()};
+            const double* pa[2] = {sA.data(), sA.data()};
+            const double* pb[2] = {sB.data(), sB.data()};
+
+            exactStraddle.processBlock(pr, sRef.size(), 2);
+            exactStraddle.processBlock(pa, sA.size(), 2);
+            exactStraddle.processBlock(pb, sB.size(), 2);
+            const auto exactRes = exactStraddle.getResult();
+
+            straddleEngine.processBlock(pr, sRef.size(), 2);
+            straddleEngine.processBlock(pa, sA.size(), 2);
+            straddleEngine.processBlock(pb, sB.size(), 2);
+            const auto straddleRes = straddleEngine.getResult();
+
+            MD_EXPECT_TRUE(exactRes.status == MeasurementStatus::Valid);
+            MD_EXPECT_TRUE(!exactRes.usingHistogramFallback);
+            MD_EXPECT_TRUE(straddleRes.status == MeasurementStatus::Valid);
+            MD_EXPECT_TRUE(straddleRes.usingHistogramFallback);
+
+            // Sub-bin interpolation keeps fallback within 0.01 LU of exact calculation
+            MD_EXPECT_NEAR(straddleRes.integratedLufs, exactRes.integratedLufs, 0.01);
+        }
+
+        // 11e. Hardening Audit: Ultra-extreme signal > +80.0 LUFS routed to isolated overflow
+        {
+            IntegratedLoudness overEngine;
+            MD_EXPECT_TRUE(overEngine.prepare(48000.0, 2, 5));
+            const double amp85 = stereoSineAmplitudeForLufs48k(85.0);
+            std::vector<double> sig85;
+            generateSine(sig85, 48000.0, 997.0, amp85, 48000 * 2);
+            const double* p85[2] = {sig85.data(), sig85.data()};
+            overEngine.processBlock(p85, sig85.size(), 2);
+            const auto overRes = overEngine.getResult();
+            MD_EXPECT_TRUE(overRes.status == MeasurementStatus::Valid);
+            MD_EXPECT_TRUE(overRes.usingHistogramFallback);
+            MD_EXPECT_NEAR(overRes.integratedLufs, 85.0, 0.05);
+        }
+    }
+
+    // 12. Dense Automated Frequency Sweep & Pole Stability Verification Across All 6 Sample Rates
+    {
+        std::cout << "\n--- Dense Frequency Sweep & Biquad Pole Stability (50 log frequencies, 20 Hz .. 20 kHz) ---\n";
+        constexpr std::array<double, 6> kRates{44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0};
+        constexpr std::size_t kNumPoints = 50;
+
+        for (const double sr : kRates) {
+            IntegratedLoudness engine;
+            MD_EXPECT_TRUE(engine.prepare(sr, 2));
+
+            // Verify Stage 1 and Stage 2 pole stability
+            const BiquadPoleInfo p1 = engine.getStage1PoleInfo();
+            const BiquadPoleInfo p2 = engine.getStage2PoleInfo();
+            MD_EXPECT_TRUE(p1.isStable);
+            MD_EXPECT_TRUE(p2.isStable);
+            MD_EXPECT_TRUE(p1.stabilityMargin > 0.03); // Stage 1 margin >= 0.038 across all rates
+            MD_EXPECT_TRUE(p2.stabilityMargin > 0.001); // Stage 2 margin >= 0.0012 across all rates
+
+            double maxDevDb = 0.0;
+            double freqOfMaxDevHz = 0.0;
+            double sumSqDevDb = 0.0;
+            std::size_t bandCount = 0;
+
+            for (std::size_t pt = 0; pt < kNumPoints; ++pt) {
+                const double t = static_cast<double>(pt) / static_cast<double>(kNumPoints - 1u);
+                const double freqHz = 20.0 * std::pow(20000.0 / 20.0, t);
+                if (freqHz >= 0.45 * sr) {
+                    continue; // Skip points near or above Nyquist for this rate
+                }
+
+                const double actualGainDb = engine.evaluateKWeightMagnitudeDb(freqHz);
+                const double refGainDb = analyticalKWeightGainDb48k(freqHz);
+                const double devDb = std::abs(actualGainDb - refGainDb);
+
+                // Focus normative comparison on the BS.1770-4 audio band [50 Hz .. 20 kHz]
+                if (freqHz >= 50.0 && freqHz <= 20000.0) {
+                    if (devDb > maxDevDb) {
+                        maxDevDb = devDb;
+                        freqOfMaxDevHz = freqHz;
+                    }
+                    sumSqDevDb += devDb * devDb;
+                    ++bandCount;
+                }
+            }
+
+            const double rmsDevDb = (bandCount > 0) ? std::sqrt(sumSqDevDb / static_cast<double>(bandCount)) : 0.0;
+            std::cout << std::fixed << std::setprecision(4)
+                      << "SR: " << std::setw(6) << static_cast<int>(sr) << " Hz"
+                      << " | Max Dev (50..20k): " << std::setw(7) << maxDevDb << " dB @ "
+                      << std::setw(8) << std::setprecision(1) << freqOfMaxDevHz << " Hz"
+                      << " | RMS Dev: " << std::setw(7) << std::setprecision(4) << rmsDevDb << " dB"
+                      << " | Stage 1 Margin: " << std::setw(6) << p1.stabilityMargin
+                      << " (r=" << p1.maxRadius << ")"
+                      << " | Stage 2 Margin: " << std::setw(6) << p2.stabilityMargin
+                      << " (r=" << p2.maxRadius << ")\n";
+
+            // Normative tolerance assertion: <= 0.01 dB across 50 Hz .. 20 kHz for all 6 rates
+            MD_EXPECT_TRUE(maxDevDb <= 0.010);
+
+            // Also test live audio filtering at key frequencies to verify end-to-end DSP matching
+            for (const double testFreq : {50.0, 100.0, 1000.0, 5000.0, 10000.0}) {
+                if (testFreq >= 0.45 * sr) {
+                    continue;
+                }
+                engine.reset();
+                const double amp = 0.2;
+                const std::size_t n = static_cast<std::size_t>(std::llround(sr * 4.0));
+                std::vector<double> s;
+                generateSine(s, sr, testFreq, amp, n);
+                const double* ptrs[2] = {s.data(), s.data()};
+                engine.processBlock(ptrs, n, 2);
+                const double theoreticalLufs =
+                    -0.691 + 10.0 * std::log10(amp * amp) + analyticalKWeightGainDb48k(testFreq);
+                MD_EXPECT_NEAR(engine.getIntegratedLoudness(), theoreticalLufs, 0.03);
+            }
+        }
     }
 
     if (md::test::gFailures == 0) {
-        std::cout << "[PASS] test_integrated_loudness\n";
+        std::cout << "\n[PASS] test_integrated_loudness (All 12 test suites passed successfully)\n";
         return 0;
     }
+    std::cerr << "\n[FAIL] test_integrated_loudness had " << md::test::gFailures << " failures\n";
     return 1;
 }

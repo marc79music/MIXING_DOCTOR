@@ -27,12 +27,23 @@ enum class MeasurementStatus : uint8_t {
 };
 
 /**
+ * Pole stability disclosure for second-order IIR biquad sections.
+ */
+struct BiquadPoleInfo {
+    double radius1 = 0.0;
+    double radius2 = 0.0;
+    double maxRadius = 0.0;
+    double stabilityMargin = 0.0; // 1.0 - maxRadius (> 0.0 indicates strictly inside unit circle)
+    bool isStable = false;
+};
+
+/**
  * Explicit calibration & resource disclosure for the configured K-weighting filterbank.
  *
  * ITU-R BS.1770-4 defines normative digital filter coefficients at 48 kHz and leaves
  * > 20 kHz weighting uncalibrated at high sample rates (88.2–192 kHz). This metadata
- * exposes the validated frequency range and preallocated footprint rather than silently
- * claiming unverified extended-band compliance.
+ * exposes the validated frequency range, exact histogram domain [-70.0, +80.0] LUFS,
+ * and preallocated footprint rather than silently claiming unverified extended-band compliance.
  */
 struct LoudnessCalibrationInfo {
     double sampleRate = 0.0;
@@ -45,6 +56,10 @@ struct LoudnessCalibrationInfo {
     double max48kCurveDeviationDb50To20k = 0.0;
     std::size_t maxExactBlocks = 0;
     std::size_t memoryFootprintBytes = 0;
+    double histogramMinLufs = -70.0;
+    double histogramMaxLufs = 80.0;
+    double histogramBinWidthLu = 0.01;
+    std::size_t maxOverflowExactBlocks = 1024;
 };
 
 struct IntegratedLoudnessResult {
@@ -75,8 +90,9 @@ struct IntegratedLoudnessResult {
  *  - Supported channel layouts: Mono (1, weight G=1.0) and Stereo (2, weights G_L=G_R=1.0).
  *  - Deterministic across arbitrary callback segmentation sizes (1 .. 4096+ samples).
  *  - Bounded preallocated gating storage: exact double block energies up to maxExactBlocks
- *    (default 72,000 blocks = 2 hours), seamlessly backed by a preallocated 12,000-bin
- *    (0.01 LU, [-70, +50] LUFS) summed-energy histogram for unbounded continuous streams.
+ *    (default 72,000 blocks = 2 hours), backed by a 15,000-bin (0.01 LU, [-70.0, +80.0] LUFS)
+ *    histogram with sub-bin boundary linear interpolation and 1024-element exact overflow storage
+ *    for continuous streams exceeding maxExactBlocks.
  *  - Non-finite input samples (NaN, +Inf, -Inf) are sanitized to 0.0 prior to filtering so
  *    a bad sample never poisons filter delay state or subsequent blocks.
  */
@@ -93,9 +109,11 @@ public:
 
     static constexpr std::size_t kSubBlocksPerGatingBlock = 4; // 4 x 100 ms = 400 ms
     static constexpr std::size_t kDefaultMaxExactBlocks = 72000; // 2 hours @ 10 hops/s
-    static constexpr std::size_t kHistogramBins = 12000; // [-70.0, +50.0] LUFS @ 0.01 LU
+    static constexpr std::size_t kHistogramBins = 15000; // [-70.0, +80.0] LUFS @ 0.01 LU
     static constexpr double kHistogramMinLufs = -70.0;
+    static constexpr double kHistogramMaxLufs = 80.0;
     static constexpr double kHistogramBinWidthLu = 0.01;
+    static constexpr std::size_t kMaxOverflowExactBlocks = 1024;
 
     IntegratedLoudness() = default;
 
@@ -141,6 +159,10 @@ public:
     [[nodiscard]] double getIntegratedLoudness() const noexcept;
     [[nodiscard]] IntegratedLoudnessResult getResult() const noexcept;
     [[nodiscard]] LoudnessCalibrationInfo getCalibrationInfo() const noexcept;
+
+    [[nodiscard]] double evaluateKWeightMagnitudeDb(double freqHz) const noexcept;
+    [[nodiscard]] BiquadPoleInfo getStage1PoleInfo() const noexcept;
+    [[nodiscard]] BiquadPoleInfo getStage2PoleInfo() const noexcept;
 
     [[nodiscard]] bool isPrepared() const noexcept { return prepared_; }
     [[nodiscard]] double sampleRate() const noexcept { return sampleRate_; }
@@ -224,8 +246,17 @@ private:
 
     std::size_t maxExactBlocks_ = kDefaultMaxExactBlocks;
     std::vector<double> exactBlocks_;
+
+    // Histogram storage: 15,000 bins covering [-70.0, +80.0] LUFS @ 0.01 LU
     std::vector<double> histEnergySum_;
     std::vector<uint64_t> histCount_;
+
+    // Exact high-overflow storage for blocks >= +80.0 LUFS
+    uint64_t highOverflowCount_ = 0;
+    double highOverflowEnergySum_ = 0.0;
+    std::size_t highOverflowExactCount_ = 0;
+    double highOverflowExactEnergySum_ = 0.0;
+    std::vector<double> highOverflowExact_;
 };
 
 } // namespace md::dsp
