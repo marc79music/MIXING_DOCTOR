@@ -1,110 +1,82 @@
 # MIXING DOCTOR — PHASE 0.4.1 STEP 1: IMPLEMENTATION & DSP SPECIFICATION
-## Final Corrective Patch — Histogram Gating Accuracy & High-Level Overflow
+## Final Mathematical Correction — Exact Relative Loudness Gating
 
 - **Document ID:** `MD-PHASE-0.4.1-STEP1-IMPL-FINAL`
-- **Revision:** Step 1 Final Corrective Patch
+- **Revision:** Step 1 Final — Exact Relative Gating (Histogram Fallback Eliminated)
 - **Target Scope:** Phase 0.4.1 Step 1 — Standalone ITU-R BS.1770-4 Integrated Loudness (`LUFS-I`) DSP Engine
 - **Baseline Preserved:** Phase 0 Step 0.3.3 FINAL (reference commit `c0a9423a8ff6865d288861754572b57a58e9fdea`)
-- **Current Baseline Reference:** `f5d3d809dcb4b6b9237a8079fd99a2970c76cb7d`
+- **Prior Step 1 Reference Commit:** `6ceef3831317d4750f50f98e8d2e9fda20c3391e` (`.git` absent in container snapshot; verified on actual workspace files)
 - **Specification Alignment:** Phase 0.4.1 REV 3.10
 
 ---
 
-## 1. Pre-Implementation Baseline Audit & Corrective Scope
+## 1. Pre-Implementation Baseline Preservation & Module Boundary
 
-Before implementing this corrective patch, the Phase 0.3.3 baseline was strictly audited and preserved:
-- `MixingDoctor/CMakeLists.txt`: Defines C++20 static library `MixingDoctorCore` (`core/src/*`, zero JUCE dependency), optional JUCE 9.0.6 AUv2 plugins (`MD_ENABLE_JUCE`, `MD_BUILD_PLUGINS`), and `MD_BUILD_TESTS`.
-- `MixingDoctor/core/include/md/` & `MixingDoctor/core/src/`: Host `BasicAnalyzer`, `SpscAudioRingBuffer`, `Protocol.hpp` (IPC V1), `TrackRuntime`, `MasterRuntime`, `SessionRegistry`, `UdsTransport`, `PluginStateController`, `Uuid`.
-- `MixingDoctor/plugins/`: `TrackPluginProcessor` (`MxDr` / `Mdtr`) and `MasterPluginProcessor` (`MxDr` / `Mdms`), linking `MixingDoctorCore` + `juce::juce_audio_utils`.
-- `MixingDoctor/tests/`: 20 repository files (`TestHarness.hpp` with `MD_ENABLE_ALLOC_HOOK` / `AllocationGuard`, 14 C++ test executables, `sim_track_client`, and `test_install_step0_3.sh`).
-- **Module Placement:** `MixingDoctor/plugins/common/dsp/IntegratedLoudness.hpp` and `MixingDoctor/plugins/common/dsp/IntegratedLoudness.cpp`, compiled into standalone static library `MixingDoctorDsp` with zero JUCE dependency and zero modifications to `MixingDoctorCore`, `Protocol.hpp`, or TRACK/MASTER plugin processors.
+The Phase 0.3.3 baseline and Step 1 isolation guarantees remain strictly preserved:
+- `MixingDoctor/CMakeLists.txt`: Defines C++20 static library `MixingDoctorCore` (`core/src/*`, zero JUCE dependency), standalone C++20 static library `MixingDoctorDsp` (`plugins/common/dsp/IntegratedLoudness.cpp`, zero JUCE dependency), optional JUCE 9.0.6 AUv2 plugins (`MD_ENABLE_JUCE`, `MD_BUILD_PLUGINS`), and `MD_BUILD_TESTS`.
+- Untouched components: `Protocol.hpp` (IPC V1), `TrackRuntime`, `MasterRuntime`, `BasicAnalyzer`, `SpscAudioRingBuffer`, `SessionRegistry`, `UdsTransport`, and TRACK/MASTER AUv2 plugin processors (`MxDr` / `Mdtr` / `Mdms`).
+- Module files: `MixingDoctor/plugins/common/dsp/IntegratedLoudness.hpp` and `MixingDoctor/plugins/common/dsp/IntegratedLoudness.cpp`.
 
 ---
 
-## 2. Root Cause Analysis & Corrective Patch Resolutions
+## 2. Removal of Histogram Approximation & Exact Gating Architecture
 
-The previous implementation possessed two technical weaknesses that this final patch directly eliminates:
+### Why the Histogram Fallback Was Eliminated
+Earlier Step 1 revisions fell back to a 200,000-bin histogram (`[-70.0, +130.0] LUFS`, `0.001 LU` bins) with sub-bin linear interpolation once `maxExactBlocks` was exceeded. Linear interpolation inside a bin (`HistogramBin::minEnergy`/`maxEnergy`) assumes uniform energy density and cannot mathematically guarantee exact classification when arbitrary block distributions cluster inside a single bin or straddle the relative threshold $\Gamma_{\text{rel}}$. It also imposed an artificial `+130.0 LUFS` domain cap and allocated `4.8 MB` per instance (`~312 MB` across 65 instances) for an approximate fallback.
 
-### Defect A: Histogram Relative-Gate Accuracy & Boundary Straddling
-- **Root Cause Analysis:** Naive fractional interpolation within 0.01 LU bins was mathematically incapable of determining whether individual blocks within a bin fell above or below the relative gate threshold when populations straddled the boundary. When a single bin contained multiple blocks or when populations clustered within a narrow interval, linear scaling based on interval distance could misclassify energy.
-- **Underlying DSP Correction:** 
-  1. Replaced the 0.01 LU bins with a unified high-resolution 200,000-bin histogram covering `[-70.0, +130.0] LUFS` at **0.001 LU (1 milli-LU)** bin width.
-  2. Each `HistogramBin` explicitly tracks four quantities: `double energySum`, `float minEnergy`, `float maxEnergy`, and `uint32_t count`.
-  3. During `getResult()` fallback evaluation, the relative threshold $z_{\text{rel}} = 0.1 \bar{z}_{\text{abs}}$ is compared against the threshold bin's empirical `[minEnergy, maxEnergy]`:
-     - If $z_{\text{rel}} < \text{minEnergy}$: 100% of blocks in the bin are strictly above threshold; the entire bin energy and count survive.
-     - If $z_{\text{rel}} \ge \text{maxEnergy}$: 100% of blocks in the bin are strictly below or equal to threshold; 0 blocks survive.
-     - If $z_{\text{rel}} \in [\text{minEnergy}, \text{maxEnergy}]$: empirical span $\Delta = \text{maxEnergy} - \text{minEnergy} > 0$ defines the exact survival fraction $\alpha = (\text{maxEnergy} - z_{\text{rel}}) / \Delta \in [0.0, 1.0]$. Because bin width is 1 milli-LU (0.001 LU), maximum sub-bin error is strictly bounded by $\le 0.001\text{ LU}$, and for distinct populations separated by $> 0.001\text{ LU}$, classification is 100% exact.
-
-### Defect B: High-Level Overflow Above +80 LUFS
-- **Root Cause Analysis:** The previous implementation maintained a fixed 1,024-element overflow array for blocks exceeding +80 LUFS. Once more than 1,024 overflow blocks were received, subsequent blocks were aggregated into an unclassifiable scalar accumulator. If the relative gate threshold subsequently rose above +80 LUFS, the engine could not determine which overflow blocks survived, introducing substantial gating errors.
-- **Underlying DSP Correction:**
-  1. Eliminated the separate overflow buffer and scalar accumulator entirely.
-  2. Expanded the unified histogram to span from `-70.0 LUFS` to `+130.0 LUFS` ($200.0\text{ LU}$ total dynamic range) with 200,000 bins.
-  3. Every block with loudness up to $+130.0\text{ LUFS}$ (including $> 1,024$ and $> 10,000$ blocks at $+82, +85, +95, +105, +120\text{ LUFS}$) is natively binned with 1 milli-LU resolution and is individually and accurately classifiable against any relative threshold.
-  4. Explicitly declared the operational numerical domain as `[-70.0, +130.0] LUFS`. Blocks exceeding $+130.0\text{ LUFS}$ or non-finite inputs deterministically trigger `MeasurementStatus::NumericalError`.
+### Final Exact Design (`IntegratedLoudness`)
+1. **100% Exact Individual Block Retention:**
+   - Every absolute-gated (`> -70.0 LUFS`) 400 ms block energy $z_j$ is stored verbatim in IEEE-754 `double` precision inside `exactBlocks_` (`std::vector<double>`), preallocated once during `prepare(sampleRate, channelCount, maxExactBlocks)`.
+   - Default capacity: `kDefaultMaxExactBlocks = 72000` (`2.0 hours` = `7,200.0 s` of active `> -70.0 LUFS` audio at `100 ms` hop).
+   - Zero histogram bins, zero quantization, zero sub-bin interpolation, and no artificial `+130.0 LUFS` ceiling (any finite IEEE-754 double energy is supported; only genuine non-finite overflow triggers `MeasurementStatus::NumericalError`).
+2. **Neumaier Compensated Energy Summation:**
+   - Both `absGatedEnergySum_` (updated at 10 hops/s) and `relEnergySum` (computed in `getResult()`) use Neumaier compensated `double` summation (`absGatedEnergyComp_` / `relEnergyComp`).
+   - Prevents floating-point swamping when mixing extreme dynamic ranges (verified across a `185 dB` bimodal spread of `+120 LUFS` and `-65 LUFS` with `0.00e+00 LU` order-invariance error).
+3. **Explicit Capacity-Exceeded Policy (No Silent Approximation / No Allocation):**
+   - Silent and below-gate blocks (`weightedBlockEnergy <= kAbsGateEnergyThreshold`, i.e., `<= -70.0 LUFS`) do **not** consume exact gating storage, so long silent gaps do not exhaust capacity.
+   - If `absGatedBlockCount_ == maxExactBlocks_` and another absolute-gated (`> -70.0 LUFS`) block arrives:
+     - **Zero** heap allocations occur.
+     - **Zero** fallback approximations are invoked.
+     - `capacityExceeded_` latches `true`.
+     - `getMeasurementStatus()` and `getResult()` deterministically return **`MeasurementStatus::CapacityExceeded`**, `res.capacityExceeded = true`, and `-infinity` for `integratedLufs`, `ungatedLufs`, and `relativeThresholdLufs` so callers never mistake an incomplete stream for a valid measurement.
+     - `reset()` clears `capacityExceeded_` and all accumulated gating history in `O(1)` (`0.03 us`) with zero heap allocations.
+     - `resetDiscontinuity()` zeroes K-weighting delay state and active 400 ms sliding window while preserving committed exact history.
 
 ---
 
 ## 3. Normative Mathematical Specification (ITU-R BS.1770-4)
 
 ### 3.1 K-Weighting Filter Cascade (`double` Precision DF2T)
-Each channel $c \in \{0, \dots, C-1\}$ passes through an independent cascade of two Direct Form II Transposed IEEE-754 `double` biquads (zero cross-channel state sharing):
-
+Each channel $c \in \{0, \dots, C-1\}$ passes through an independent cascade of two Direct Form II Transposed IEEE-754 `double` biquads:
 1. **Stage 1 (Head-Diffraction High-Shelf, $+3.999843853973347\text{ dB}$):**
-   - At $F_s = 48000\text{ Hz}$: uses exact ITU-R BS.1770-4 Table 1 double literals:
-     $b_0 = 1.53512485958697$, $b_1 = -2.69169618940638$, $b_2 = 1.19839281085285$, $a_1 = -1.69065929318241$, $a_2 = 0.73248077421585$.
-   - Across $44.1\text{ kHz} \dots 192\text{ kHz}$: prewarped bilinear transform from BS.1770-4 prototype ($f_0 = 1681.974450955533\text{ Hz}$, $G = 3.999843853973347\text{ dB}$, $Q = 0.7071752369554196$, $V_b = V_h^{0.4996667741545416}$).
-   - **Pole Stability Margin:** Poles are complex conjugates with $|p| \in [0.844154, 0.961830]$, maintaining a strict stability margin $1 - |p| \ge 0.038170$ across all rates.
+   - At $F_s = 48000\text{ Hz}$: exact ITU-R BS.1770-4 Table 1 coefficients.
+   - Across `44.1 / 88.2 / 96 / 176.4 / 192 kHz`: prewarped bilinear transform ($f_0 = 1681.974450955533\text{ Hz}$, $Q = 0.7071752369554196$). Pole stability margin $1 - |p| \ge 0.0382$ across all 6 rates.
 2. **Stage 2 (RLB 2nd-Order High-Pass Filter):**
-   - At $F_s = 48000\text{ Hz}$: uses exact ITU-R BS.1770-4 Table 2 double literals:
-     $b = [1.0, -2.0, 1.0]$, $a_1 = -1.99004745483398$, $a_2 = 0.99007225036621$.
-   - Across $44.1\text{ kHz} \dots 192\text{ kHz}$: prewarped bilinear transform ($f_0 = 38.13547087602444\text{ Hz}$, $Q = 0.5003270373238773$) with numerator scaled by $g = a_{0,\text{48k}} / a_{0,F_s}$ so the $48\text{ kHz}$ Table 2 passband scaling is preserved across all 6 sample rates ($\le 0.0077\text{ dB}$ max deviation vs $48\text{ kHz}$ across $50\text{ Hz} \dots 20\text{ kHz}$).
-   - **Pole Stability Margin:** Poles are complex conjugates with $|p| \in [0.994585, 0.998754]$, maintaining a strict stability margin $1 - |p| \ge 0.001246$ across all rates.
+   - At $F_s = 48000\text{ Hz}$: exact ITU-R BS.1770-4 Table 2 coefficients.
+   - Across `44.1 / 88.2 / 96 / 176.4 / 192 kHz`: prewarped bilinear transform ($f_0 = 38.13547087602444\text{ Hz}$, $Q = 0.5003270373238773$) scaled by $a_{0,48\text{k}}/a_{0,F_s}$ ($\le 0.0077\text{ dB}$ max curve deviation vs 48 kHz across $50\text{ Hz} \dots 20\text{ kHz}$). Pole stability margin $1 - |p| \ge 0.0012$ across all 6 rates.
 
 ### 3.2 Calibration Range & Extended High-Frequency Disclosure
-- **Validated Audio Band:** `[20 Hz .. 20,000 Hz]` (up to `min(20000.0, 0.5 * sampleRate)`).
-- **20–40 kHz Limitation (`REV 3.10` Open Issue):** ITU-R BS.1770-4 specifies normative coefficients only at `48 kHz` (`<= 24 kHz` Nyquist). For `88.2 / 96 / 176.4 / 192 kHz`, `LoudnessCalibrationInfo::highFrequencyExtendedCalibrated` explicitly reports `false` (`hasExtendedHighFrequencyRange == true`) rather than claiming unverified ultrasonic compliance.
+- **Validated Audio Band:** `[20 Hz .. 20,000 Hz]` (`std::min(20000.0, 0.5 * sampleRate)`).
+- **20–40 kHz Limitation (`REV 3.10` Open Issue):** `LoudnessCalibrationInfo::highFrequencyExtendedCalibrated` explicitly reports `false` (`hasExtendedHighFrequencyRange == true` for `> 48 kHz`).
 
-### 3.3 Channel Configuration & Weighting
-- Supported layouts: **Mono (`1` channel, $G_0 = 1.0$)** and **Stereo (`2` channels, $G_L = 1.0, G_R = 1.0$)**.
-- Unsupported sample rates or channel counts enter `MeasurementStatus::InvalidConfiguration`.
-
-### 3.4 Block Energy, Hop, and Two-Pass Gating
-1. **100 ms Sub-Blocks & 400 ms Gating Blocks:**
-   - Hop $L_h = \text{llround}(0.1 F_s)$ samples; gating block $L_w = 4 L_h$ samples (`400 ms`), left-aligned $[j L_h, j L_h + L_w)$.
-   - Trailing incomplete blocks shorter than `400 ms` are excluded from completed block counts until completed by subsequent samples.
-2. **Block Energy & Loudness:**
-   $$z_j = \sum_{c=0}^{C-1} G_c \left(\frac{1}{4}\sum_{m=0}^{3} \text{mean\_sq}_{j+m, c}\right), \qquad l_j = -0.691 + 10\log_{10}(z_j)$$
-3. **Absolute Gate (`-70.0 LUFS`):**
-   Retains $J_{\text{abs}} = \{j : z_j > 10^{(-70.0 + 0.691)/10}\}$. If $|J_{\text{abs}}| = 0$, returns `MeasurementStatus::SilenceOrBelowGate` and $-\infty\text{ LUFS}$.
-4. **Ungated Loudness & Relative Threshold (`-10.0 LU`):**
-   $$\bar{z}_{\text{abs}} = \frac{1}{|J_{\text{abs}}|}\sum_{j \in J_{\text{abs}}} z_j, \qquad \Gamma_{\text{rel}} = -0.691 + 10\log_{10}(\bar{z}_{\text{abs}}) - 10.0$$
-5. **Relative Gate & Final Integrated Loudness:**
-   In energy domain, $l_j > \Gamma_{\text{rel}} \iff z_j > 0.1\,\bar{z}_{\text{abs}}$.
-   $$I = -0.691 + 10\log_{10}\left(\frac{1}{|J_{\text{rel}}|}\sum_{j \in J_{\text{rel}}} z_j\right)$$
+### 3.3 Channel Configuration & Exact Two-Pass Gating
+- Supported layouts: **Mono (`1`, $G_0 = 1.0$)** and **Stereo (`2`, $G_L = G_R = 1.0$)**.
+- **Hop & Window:** $L_h = \text{llround}(0.1 F_s)$ (`100 ms`), $L_w = 4 L_h$ (`400 ms`), left-aligned. Trailing incomplete blocks $< 400\text{ ms}$ wait for subsequent samples.
+- **Pass 1 (Absolute Gate):** $J_{\text{abs}} = \{j : z_j > 10^{(-70.0 + 0.691)/10}\}$. If $|J_{\text{abs}}| = 0$, returns `SilenceOrBelowGate` (`-inf LUFS`).
+- **Pass 2 (Exact Relative Gate):** $\bar{z}_{\text{abs}} = \frac{1}{|J_{\text{abs}}|}\sum_{j \in J_{\text{abs}}} z_j$, $\Gamma_{\text{rel}} = -0.691 + 10\log_{10}(\bar{z}_{\text{abs}}) - 10.0$, and $J_{\text{rel}} = \{j \in J_{\text{abs}} : z_j > 0.1\,\bar{z}_{\text{abs}}\}$ evaluated verbatim over every exact `double` entry in `exactBlocks_`:
+  $$I = -0.691 + 10\log_{10}\left(\frac{1}{|J_{\text{rel}}|}\sum_{j \in J_{\text{rel}}} z_j\right)$$
 
 ---
 
-## 4. Dual Storage Architecture: Bounded Exact & Unified 200,000-Bin Fallback
+## 4. Quantified Bounded Memory & Real-Time Safety
 
-1. **Exact Storage Mode ($N \le \text{maxExactBlocks}$, default $72,000$ blocks = $2.0$ hours):**
-   - $100\%$ exact double precision storage of every gating block energy $z_j$.
-   - Bit-for-bit ITU-R BS.1770-4 compliance with zero approximation, zero binning error, and zero quantization.
-2. **Unified High-Resolution Histogram Mode ($N > \text{maxExactBlocks}$):**
-   - **Range:** `[-70.0, +130.0] LUFS` across $200,000$ bins at $0.001\text{ LU}$ (1 milli-LU) resolution.
-   - **Empirical Boundary Bounds:** Tracks `minEnergy` and `maxEnergy` per bin, ensuring exact separation across populations separated by $> 0.001\text{ LU}$ and strictly bounded error $\le 0.001\text{ LU}$ within bins.
-   - **No Overflow Storage:** Completely replaces the previous separate 1,024 overflow buffer with native binned coverage up to $+130.0\text{ LUFS}$.
-3. **Zero Heap Allocations on Audio / DSP Paths:**
-   - All memory is preallocated during `prepare()`.
-   - `processBlock()`, `reset()`, `resetDiscontinuity()`, `getResult()`, and `getIntegratedLoudness()` perform **zero allocations**.
-4. **Memory Footprint:**
-   - Inline object: $\approx 480\text{ B}$
-   - `exactBlocks_` ($72,000 \times 8\text{ B}$): $576,000\text{ B}$
-   - `bins_` ($200,000 \times 24\text{ B}$ `HistogramBin`): $4,800,000\text{ B}$
-   - **Total per instance:** **$5,376,480\text{ B}$** ($\approx 5.13\text{ MiB}$)
-   - **16 Instances:** **$86,023,680\text{ B}$** ($\approx 82.04\text{ MiB}$)
-   - **65 Instances (64 TRACK + 1 MASTER):** **$349,471,200\text{ B}$** ($\approx 333.28\text{ MiB}$)
-   - Well within the Phase 0.4.1 REV 3.10 buffer model ceiling ($360\text{ MiB}$).
+- Inline `sizeof(IntegratedLoudness)`: **`384 B`**
+- Preallocated `exactBlocks_` (`72,000 * 8 B`): **`576,000 B`**
+- **Total per instance:** **`576,384 B` (`0.550 MiB`)** — a **9.33x reduction** vs the prior histogram footprint (`5,376,424 B`).
+- **16 Instances:** **`9,222,144 B` (`8.795 MiB`)**
+- **32 Instances:** **`18,444,288 B` (`17.590 MiB`)**
+- **65 Instances (`64 TRACK + 1 MASTER`):** **`37,464,960 B` (`35.729 MiB`)**
+- **Zero heap allocations** during `processBlock()`, `reset()`, `resetDiscontinuity()`, `getResult()`, and `getIntegratedLoudness()` (verified by `md::test::AllocationGuard`).
 
 ---
 
@@ -113,8 +85,9 @@ Each channel $c \in \{0, \dots, C-1\}$ passes through an independent cascade of 
 | Aspect | Status | Notes |
 |:---|:---|:---|
 | Standalone DSP engine (`IntegratedLoudness`) | **Implemented & Verified** | Pure C++20 in `MixingDoctor/plugins/common/dsp/` |
-| Static library & unit tests / benchmark | **Compiled** | `g++ 12.2.0 -std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Werror` |
-| Unit tests (14 suites) & 14 Phase 0.3.3 core tests | **Tested & Validated** | All 14 Step 1 suites + all 14 Phase 0.3.3 core tests passed (`0` failures) |
-| Performance benchmark | **Benchmarked** | Host Linux x86_64 container; isolated worker-thread `getResult()` percentiles measured |
-| Official EBU/ITU bitstream WAV validation | **Not yet validated** | External WAV bitstreams absent from workspace; analytical vectors passed |
-| TRACK / MASTER plugin runtime wiring | **Not yet integrated** | Scheduled for Step 2; Phase 0.3.3 plugin binaries & IPC V1 preserved untouched |
+| Static library & tests (`-Werror`, ASan+UBSan) | **Compiled & Passed** | `g++ 12.2.0 -std=c++20`, 16/16 Step 1 suites + 53/53 independent ref checks |
+| Phase 0.3.3 C++ core regression & installer tests | **Tested & Validated** | 14/14 core tests + 13/13 `test_install_step0_3.sh` cases passed |
+| Performance benchmark | **Benchmarked** | Linux x86_64 host container (`0.550 MiB`/inst; `~13.0-14.4 ns/frame`) |
+| Official EBU/ITU bitstream WAV validation | **Not yet validated** | External `seq-3341-*.wav` files absent from workspace |
+| macOS / CMake / JUCE / Logic Pro / Instruments | **Not yet validated** | Linux container lacks `cmake`, AppleClang arm64, JUCE 9.0.6, Logic Pro 11 |
+| TRACK / MASTER plugin runtime wiring | **Not yet integrated** | Scheduled for Step 2; Phase 0.3.3 plugins & IPC V1 untouched |

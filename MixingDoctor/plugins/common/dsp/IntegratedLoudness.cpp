@@ -33,6 +33,21 @@ constexpr double kStage2Q = 0.5003270373238773;
 // Absolute gate in energy domain: 10^((-70.0 + 0.691) / 10.0)
 constexpr double kAbsGateEnergyThreshold = 1.1724653048251077e-07;
 
+// Neumaier compensated summation step to avoid swamping across wide dynamic ranges
+inline bool neumaierAccumulate(double& sum, double& comp, double value) noexcept {
+    const double t = sum + value;
+    if (!std::isfinite(t)) {
+        return false;
+    }
+    if (std::abs(sum) >= std::abs(value)) {
+        comp += (sum - t) + value;
+    } else {
+        comp += (value - t) + sum;
+    }
+    sum = t;
+    return std::isfinite(sum + comp);
+}
+
 BiquadPoleInfo computePoleInfo(double a1, double a2) noexcept {
     BiquadPoleInfo info{};
     const double disc = a1 * a1 - 4.0 * a2;
@@ -96,6 +111,7 @@ bool IntegratedLoudness::prepare(double sampleRate,
         prepared_ = false;
         runtimeConfigError_ = true;
         numericalError_ = false;
+        capacityExceeded_ = false;
         sampleRate_ = 0.0;
         channelCount_ = 0;
         hopSamples_ = 0;
@@ -103,9 +119,6 @@ bool IntegratedLoudness::prepare(double sampleRate,
         max48kCurveDeviationDb50To20k_ = 0.0;
         maxExactBlocks_ = 0;
         exactBlocks_.clear();
-        bins_.clear();
-        minOccupiedBin_ = kHistogramBins;
-        maxOccupiedBin_ = 0;
         clearFilterAndWindowState();
         return false;
     }
@@ -118,11 +131,8 @@ bool IntegratedLoudness::prepare(double sampleRate,
 
     configureKWeighting(sampleRate_);
 
-    // Preallocate all dynamic buffers once in prepare() so processBlock() never allocates
+    // Preallocate exact gating storage once in prepare() so processBlock() never allocates
     exactBlocks_.assign(maxExactBlocks_, 0.0);
-    bins_.assign(kHistogramBins, HistogramBin{});
-    minOccupiedBin_ = kHistogramBins;
-    maxOccupiedBin_ = 0;
 
     prepared_ = true;
     reset();
@@ -194,6 +204,7 @@ void IntegratedLoudness::clearFilterAndWindowState() noexcept {
 void IntegratedLoudness::reset() noexcept {
     runtimeConfigError_ = false;
     numericalError_ = false;
+    capacityExceeded_ = false;
     clearFilterAndWindowState();
 
     totalSamplesProcessed_ = 0;
@@ -202,17 +213,7 @@ void IntegratedLoudness::reset() noexcept {
     absGatedBlockCount_ = 0;
     nonFiniteSampleCount_ = 0;
     absGatedEnergySum_ = 0.0;
-    usingHistogramFallback_ = false;
-
-    // Fast sparse reset of occupied bins to preserve cache efficiency
-    if (maxOccupiedBin_ >= minOccupiedBin_ && minOccupiedBin_ < kHistogramBins) {
-        const std::size_t endIdx = std::min(maxOccupiedBin_ + 1u, kHistogramBins);
-        for (std::size_t i = minOccupiedBin_; i < endIdx; ++i) {
-            bins_[i] = HistogramBin{};
-        }
-    }
-    minOccupiedBin_ = kHistogramBins;
-    maxOccupiedBin_ = 0;
+    absGatedEnergyComp_ = 0.0;
 }
 
 void IntegratedLoudness::resetDiscontinuity() noexcept {
@@ -357,51 +358,23 @@ void IntegratedLoudness::commitCompletedSubBlock() noexcept {
 }
 
 void IntegratedLoudness::recordAbsoluteGatedBlock(double weightedBlockEnergy) noexcept {
-    const double nextSum = absGatedEnergySum_ + weightedBlockEnergy;
-    if (!std::isfinite(nextSum)) {
+    if (capacityExceeded_) {
+        ++absGatedBlockCount_;
+        return;
+    }
+    if (absGatedBlockCount_ >= maxExactBlocks_) {
+        capacityExceeded_ = true;
+        ++absGatedBlockCount_;
+        return;
+    }
+
+    if (!neumaierAccumulate(absGatedEnergySum_, absGatedEnergyComp_, weightedBlockEnergy)) {
         numericalError_ = true;
         clearFilterAndWindowState();
         return;
     }
-    absGatedEnergySum_ = nextSum;
 
-    const double blockLufs = energyToLufs(weightedBlockEnergy);
-    // Explicit numerical domain check: [-70.0, +130.0] LUFS
-    if (blockLufs > kHistogramMaxLufs) {
-        numericalError_ = true;
-        clearFilterAndWindowState();
-        return;
-    }
-
-    if (blockLufs > kHistogramMinLufs) {
-        const double scaled = (blockLufs - kHistogramMinLufs) / kHistogramBinWidthLu;
-        std::size_t binIndex = static_cast<std::size_t>(scaled);
-        if (binIndex >= kHistogramBins) {
-            binIndex = kHistogramBins - 1u;
-        }
-        auto& b = bins_[binIndex];
-        b.energySum += weightedBlockEnergy;
-        ++b.count;
-        const float energyF = static_cast<float>(weightedBlockEnergy);
-        if (energyF < b.minEnergy) {
-            b.minEnergy = energyF;
-        }
-        if (energyF > b.maxEnergy) {
-            b.maxEnergy = energyF;
-        }
-        if (binIndex < minOccupiedBin_) {
-            minOccupiedBin_ = binIndex;
-        }
-        if (binIndex > maxOccupiedBin_) {
-            maxOccupiedBin_ = binIndex;
-        }
-    }
-
-    if (absGatedBlockCount_ < maxExactBlocks_) {
-        exactBlocks_[absGatedBlockCount_] = weightedBlockEnergy;
-    } else {
-        usingHistogramFallback_ = true;
-    }
+    exactBlocks_[static_cast<std::size_t>(absGatedBlockCount_)] = weightedBlockEnergy;
     ++absGatedBlockCount_;
 }
 
@@ -411,6 +384,9 @@ MeasurementStatus IntegratedLoudness::getMeasurementStatus() const noexcept {
     }
     if (numericalError_) {
         return MeasurementStatus::NumericalError;
+    }
+    if (capacityExceeded_) {
+        return MeasurementStatus::CapacityExceeded;
     }
     if (totalBlocks400ms_ == 0) {
         return MeasurementStatus::NoMeasurementYet;
@@ -432,7 +408,8 @@ IntegratedLoudnessResult IntegratedLoudness::getResult() const noexcept {
     res.totalBlocks400ms = totalBlocks400ms_;
     res.absGatedBlockCount = absGatedBlockCount_;
     res.nonFiniteSampleCount = nonFiniteSampleCount_;
-    res.usingHistogramFallback = usingHistogramFallback_;
+    res.maxExactBlocks = maxExactBlocks_;
+    res.capacityExceeded = capacityExceeded_;
     res.highFrequencyExtendedCalibrated = false;
 
     if (!prepared_ || runtimeConfigError_) {
@@ -441,6 +418,10 @@ IntegratedLoudnessResult IntegratedLoudness::getResult() const noexcept {
     }
     if (numericalError_) {
         res.status = MeasurementStatus::NumericalError;
+        return res;
+    }
+    if (capacityExceeded_) {
+        res.status = MeasurementStatus::CapacityExceeded;
         return res;
     }
     if (totalBlocks400ms_ == 0) {
@@ -452,90 +433,58 @@ IntegratedLoudnessResult IntegratedLoudness::getResult() const noexcept {
         return res;
     }
 
-    const double ungatedEnergy = absGatedEnergySum_ / static_cast<double>(absGatedBlockCount_);
+    const double totalAbsEnergy = absGatedEnergySum_ + absGatedEnergyComp_;
+    if (!std::isfinite(totalAbsEnergy) || totalAbsEnergy <= 0.0) {
+        res.status = MeasurementStatus::NumericalError;
+        return res;
+    }
+
+    const double ungatedEnergy = totalAbsEnergy / static_cast<double>(absGatedBlockCount_);
     const double ungatedLufs = energyToLufs(ungatedEnergy);
     if (!std::isfinite(ungatedLufs)) {
         res.status = MeasurementStatus::NumericalError;
         return res;
     }
 
-    // Relative threshold: L_ungated - 10.0 LU  <=>  0.1 * ungatedEnergy in energy domain
+    // Relative threshold: Gamma_rel = L_ungated - 10.0 LU  <=>  0.1 * ungatedEnergy
     const double relThresholdLufs = ungatedLufs + kRelativeGateOffsetLu;
     const double relEnergyThreshold = 0.1 * ungatedEnergy;
 
     res.ungatedLufs = ungatedLufs;
     res.relativeThresholdLufs = relThresholdLufs;
 
+    // Exact relative gating over every stored IEEE-754 double block energy
     double relEnergySum = 0.0;
-    double relCountFractional = 0.0;
+    double relEnergyComp = 0.0;
+    uint64_t relCount = 0;
 
-    if (!usingHistogramFallback_) {
-        // Primary exact mode: direct evaluation on exact double block energies
-        uint64_t exactCount = 0;
-        for (uint64_t i = 0; i < absGatedBlockCount_; ++i) {
-            const double z = exactBlocks_[static_cast<std::size_t>(i)];
-            if (z > relEnergyThreshold) {
-                relEnergySum += z;
-                ++exactCount;
+    for (uint64_t i = 0; i < absGatedBlockCount_; ++i) {
+        const double z = exactBlocks_[static_cast<std::size_t>(i)];
+        if (z > relEnergyThreshold) {
+            if (!neumaierAccumulate(relEnergySum, relEnergyComp, z)) {
+                res.status = MeasurementStatus::NumericalError;
+                res.integratedLufs = -std::numeric_limits<double>::infinity();
+                return res;
             }
+            ++relCount;
         }
-        res.relGatedBlockCount = exactCount;
-        relCountFractional = static_cast<double>(exactCount);
-    } else {
-        // Fallback mode: unified high-resolution histogram with sub-bin min/max energy bounds
-        std::size_t threshBin = 0;
-        if (relThresholdLufs >= kHistogramMaxLufs) {
-            threshBin = kHistogramBins;
-        } else if (relThresholdLufs < kHistogramMinLufs) {
-            threshBin = 0;
-        } else {
-            const double scaled = (relThresholdLufs - kHistogramMinLufs) / kHistogramBinWidthLu;
-            threshBin = static_cast<std::size_t>(scaled);
-        }
-
-        // 1. All bins strictly above threshBin are strictly above relative threshold
-        for (std::size_t i = threshBin + 1u; i <= maxOccupiedBin_ && i < kHistogramBins; ++i) {
-            const auto& b = bins_[i];
-            if (b.count > 0) {
-                relEnergySum += b.energySum;
-                relCountFractional += static_cast<double>(b.count);
-            }
-        }
-
-        // 2. Threshold bin boundary evaluation
-        if (threshBin < kHistogramBins && threshBin <= maxOccupiedBin_) {
-            const auto& b = bins_[threshBin];
-            if (b.count > 0) {
-                const float relThreshF = static_cast<float>(relEnergyThreshold);
-                if (relThreshF < b.minEnergy) {
-                    // All blocks in this bin strictly survive
-                    relEnergySum += b.energySum;
-                    relCountFractional += static_cast<double>(b.count);
-                } else if (relThreshF >= b.maxEnergy) {
-                    // All blocks in this bin strictly fail; 0 added
-                } else {
-                    // Threshold falls strictly within the bin's empirical [minEnergy, maxEnergy]
-                    const double span = static_cast<double>(b.maxEnergy - b.minEnergy);
-                    const double alpha = (span > 0.0)
-                        ? std::clamp(static_cast<double>(b.maxEnergy - relThreshF) / span, 0.0, 1.0)
-                        : 0.5;
-                    const double m = static_cast<double>(b.count) * alpha;
-                    relCountFractional += m;
-                    relEnergySum += m * 0.5 * (relEnergyThreshold + static_cast<double>(b.maxEnergy));
-                }
-            }
-        }
-
-        res.relGatedBlockCount = static_cast<uint64_t>(std::llround(relCountFractional));
     }
 
-    if (relCountFractional <= 0.0 || res.relGatedBlockCount == 0) {
+    res.relGatedBlockCount = relCount;
+    if (relCount == 0) {
         res.status = MeasurementStatus::SilenceOrBelowGate;
         res.integratedLufs = -std::numeric_limits<double>::infinity();
         return res;
     }
 
-    const double meanRelEnergy = relEnergySum / relCountFractional;
+    const double totalRelEnergy = relEnergySum + relEnergyComp;
+    if (!std::isfinite(totalRelEnergy) || totalRelEnergy <= 0.0) {
+        res.status = MeasurementStatus::NumericalError;
+        res.integratedLufs = -std::numeric_limits<double>::infinity();
+        return res;
+    }
+
+    const double meanRelEnergy = totalRelEnergy / static_cast<double>(relCount);
     const double integratedLufs = energyToLufs(meanRelEnergy);
     if (!std::isfinite(integratedLufs)) {
         res.status = MeasurementStatus::NumericalError;
@@ -596,18 +545,15 @@ LoudnessCalibrationInfo IntegratedLoudness::getCalibrationInfo() const noexcept 
     info.highFrequencyExtendedCalibrated = false;
     info.max48kCurveDeviationDb50To20k = max48kCurveDeviationDb50To20k_;
     info.maxExactBlocks = maxExactBlocks_;
+    info.maxSupportedDurationSeconds = (prepared_ && sampleRate_ > 0.0)
+        ? (static_cast<double>(maxExactBlocks_) * (static_cast<double>(hopSamples_) / sampleRate_))
+        : 0.0;
     info.memoryFootprintBytes = memoryFootprintBytes();
-    info.histogramMinLufs = kHistogramMinLufs;
-    info.histogramMaxLufs = kHistogramMaxLufs;
-    info.histogramBinWidthLu = kHistogramBinWidthLu;
-    info.histogramTotalBins = kHistogramBins;
     return info;
 }
 
 std::size_t IntegratedLoudness::memoryFootprintBytes() const noexcept {
-    return sizeof(*this) +
-           exactBlocks_.capacity() * sizeof(double) +
-           bins_.capacity() * sizeof(HistogramBin);
+    return sizeof(*this) + exactBlocks_.capacity() * sizeof(double);
 }
 
 } // namespace md::dsp

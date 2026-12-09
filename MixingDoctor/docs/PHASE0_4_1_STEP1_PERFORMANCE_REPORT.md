@@ -1,91 +1,82 @@
 # MIXING DOCTOR — PHASE 0.4.1 STEP 1: PERFORMANCE & MEMORY REPORT
-## Final Corrective Patch — Histogram Gating Accuracy & High-Level Overflow
+## Final Mathematical Correction — Exact Relative Loudness Gating
 
 - **Document ID:** `MD-PHASE-0.4.1-STEP1-PERF-REPORT-FINAL`
-- **Revision:** Step 1 Final Corrective Patch
+- **Revision:** Step 1 Final — Exact Relative Gating
 - **Benchmark Source:** `MixingDoctor/tests/bench_integrated_loudness.cpp`
 
 ---
 
 ## 1. Execution Hardware Disclosure
 
-- **Measured Hardware:** Linux x86_64 container (`4.19.0-gvisor`), AuthenticAMD Family 25 Model 1 (`3057.283 MHz`, `2` vCPUs, `8192 KB` cache), compiled with `g++ 12.2.0 -std=c++20 -O2`.
-- **Hardware Disclaimer:** These measurements reflect execution on the host Linux container environment. They are **NOT** Apple Silicon M1 Pro / arm64 measurements. Apple Silicon profiling with Xcode Instruments must be performed on the target macOS system.
+- **Measured Hardware:** Linux x86_64 container (`4.19.0-gvisor`), `g++ (Debian 12.2.0-14+deb12u1) 12.2.0`, `-std=c++20 -O2`.
+- **Hardware Disclaimer:** These measurements reflect execution on the host Linux container environment. They are **NOT** Apple Silicon M1 Pro / arm64 measurements. Native profiling on Apple Silicon via Xcode Instruments (`Time Profiler` / `Allocations`) must be performed on macOS hardware.
 
 ---
 
-## 2. Audio Callback Streaming Throughput Benchmarks (`10.0 s` Audio Streams, `5` Iterations)
+## 2. Audio Streaming Throughput Benchmarks (`10.0 s` Streams, `5` Iterations)
 
-All runs pre-generate audio outside the timed region, isolate initial `prepare()` allocation time, measure bare `while`-loop chunking overhead (`harness = 0.00 ns/frame`), and assign DSP output to a sink.
-
-| Sample Rate | Ch | Block Size | Format | `prepare()` Time | Mean DSP Time (`ns/frame`) | Per-Channel (`ns/ch-sample`) | Best (`ns/frame`) | Host 1-Core CPU | Throughput (`x RT`) | Memory Footprint |
+| Sample Rate | Ch | Block Size | Format | `prepare()` Time | Mean (`ns/frame`) | Per-Ch (`ns/ch-sample`) | Best (`ns/frame`) | Host 1-Core CPU | Throughput (`x RT`) | Memory |
 |:---|---:|---:|:---|---:|---:|---:|---:|---:|---:|---:|
-| `48,000 Hz` | 2 | 512 | `float32` | `5757.65 us` | **12.91** | 6.45 | 12.42 | **0.06%** | `1613.97x` | `5,376,424 B` |
-| `96,000 Hz` | 2 | 512 | `float32` | `5654.48 us` | **12.90** | 6.45 | 12.57 | **0.12%** | `807.40x` | `5,376,424 B` |
-| `192,000 Hz` | 2 | 512 | `float32` | `5131.82 us` | **13.16** | 6.58 | 12.87 | **0.25%** | `395.84x` | `5,376,424 B` |
-| `192,000 Hz` | 1 | 512 | `float32` | `5272.24 us` | **9.05** | 9.05 | 8.34 | **0.17%** | `575.70x` | `5,376,424 B` |
-| `192,000 Hz` | 2 | 512 | `float32` | `5317.75 us` | **13.55** | 6.78 | 13.08 | **0.26%** | `384.27x` | `5,376,424 B` |
-| `48,000 Hz` | 2 | 64 | `float32` | `410.85 us` | **13.12** | 6.56 | 12.64 | **0.06%** | `1587.80x` | `5,376,424 B` |
-| `192,000 Hz` | 2 | 64 | `float32` | `377.37 us` | **13.11** | 6.56 | 12.74 | **0.25%** | `397.18x` | `5,376,424 B` |
-| `48,000 Hz` | 2 | 512 | `float32` | `398.85 us` | **12.55** | 6.28 | 12.43 | **0.06%** | `1660.01x` | `5,376,424 B` |
-| `192,000 Hz` | 2 | 512 | `float32` | `401.37 us` | **15.01** | 7.51 | 12.60 | **0.29%** | `346.88x` | `5,376,424 B` |
-| `48,000 Hz` | 2 | 4096 | `float32` | `404.56 us` | **13.02** | 6.51 | 12.43 | **0.06%** | `1599.99x` | `5,376,424 B` |
-| `192,000 Hz` | 2 | 4096 | `float32` | `466.49 us` | **16.20** | 8.10 | 13.04 | **0.31%** | `321.47x` | `5,376,424 B` |
-| `192,000 Hz` | 2 | 512 | `float64` | `460.23 us` | **13.57** | 6.79 | 12.77 | **0.26%** | `383.74x` | `5,376,424 B` |
+| `48,000 Hz` | 2 | 512 | `float32` | `656.51 us` | **13.73** | 6.86 | 12.99 | **0.07%** | `1517.63x` | `576,384 B` |
+| `96,000 Hz` | 2 | 512 | `float32` | `700.42 us` | **13.85** | 6.92 | 12.58 | **0.13%** | `752.25x` | `576,384 B` |
+| `192,000 Hz` | 2 | 512 | `float32` | `47.64 us` | **14.36** | 7.18 | 13.81 | **0.28%** | `362.81x` | `576,384 B` |
+| `192,000 Hz` | 1 | 512 | `float32` | `926.09 us` | **8.89** | 8.89 | 8.55 | **0.17%** | `586.00x` | `576,384 B` |
+| `48,000 Hz` | 2 | 64 | `float32` | `61.11 us` | **13.45** | 6.73 | 13.12 | **0.06%** | `1548.61x` | `576,384 B` |
+| `192,000 Hz` | 2 | 64 | `float32` | `48.90 us` | **13.87** | 6.94 | 12.85 | **0.27%** | `375.46x` | `576,384 B` |
+| `48,000 Hz` | 2 | 512 | `float32` | `42.47 us` | **13.00** | 6.50 | 12.61 | **0.06%** | `1602.32x` | `576,384 B` |
+| `192,000 Hz` | 2 | 512 | `float32` | `45.53 us` | **13.29** | 6.65 | 13.01 | **0.26%** | `391.77x` | `576,384 B` |
+| `48,000 Hz` | 2 | 4096 | `float32` | `46.77 us` | **12.96** | 6.48 | 12.67 | **0.06%** | `1607.50x` | `576,384 B` |
+| `192,000 Hz` | 2 | 4096 | `float32` | `48.36 us` | **13.63** | 6.82 | 12.87 | **0.26%** | `382.07x` | `576,384 B` |
+| `192,000 Hz` | 2 | 512 | `float64` | `49.42 us` | **13.40** | 6.70 | 13.09 | **0.26%** | `388.76x` | `576,384 B` |
+
+*(Bare chunking harness overhead measured at `0.00 ns/frame`.)*
 
 ---
 
-## 3. Dedicated `getResult()` Latency & Multi-Instance Benchmarks
+## 3. Exact `getResult()` & `reset()` Latency Benchmarks
 
-Measured over 100 trials across various programme durations and instance counts ($1$, $16$, and $65$ instances):
+Measured over 100 trials (`getResult()`) and 200 trials (`reset()`) across programme durations up to the full `2.0 hour` (`72,000` active blocks) bounded exact capacity and instance counts `1`, `16`, `32`, and `65`:
 
-| Programme Length | Gating Mode & Blocks | Instances | Mean ($\mu\text{s}$) | Median ($\mu\text{s}$) | 95th Percentile ($\mu\text{s}$) | Max ($\mu\text{s}$) |
-|:---|:---|---:|---:|---:|---:|---:|
-| **$0.5\text{ seconds}$** | Exact ($2$ blocks) | **1** | 0.12 | 0.09 | 0.14 | 1.76 |
-| **$0.5\text{ seconds}$** | Exact ($2$ blocks) | **16** | 0.78 | 0.62 | 0.68 | 9.34 |
-| **$0.5\text{ seconds}$** | Exact ($2$ blocks) | **65** | 2.98 | 2.39 | 3.96 | 29.07 |
-| **$1\text{ minute}$** | Exact ($597$ blocks) | **1** | 0.66 | 0.64 | 0.65 | 2.20 |
-| **$1\text{ minute}$** | Exact ($597$ blocks) | **16** | 10.94 | 9.77 | 10.45 | 104.97 |
-| **$1\text{ minute}$** | Exact ($597$ blocks) | **65** | 51.34 | 50.17 | 82.32 | 187.85 |
-| **$10\text{ minutes}$** | Exact ($5,997$ blocks) | **1** | 5.91 | 5.88 | 5.95 | 7.59 |
-| **$10\text{ minutes}$** | Exact ($5,997$ blocks) | **16** | 112.85 | 95.53 | 162.21 | 573.38 |
-| **$10\text{ minutes}$** | Exact ($5,997$ blocks) | **65** | 404.86 | 388.25 | 468.86 | 800.21 |
-| **$2\text{ hours}$** | Exact ($71,997$ blocks) | **1** | 78.67 | 71.46 | 101.16 | 142.11 |
-| **$2\text{ hours}$** | Exact ($71,997$ blocks) | **16** | 1221.70 | 1144.50 | 1451.72 | 1559.96 |
-| **$2\text{ hours}$** | Exact ($71,997$ blocks) | **65** | 5321.88 | 5172.43 | 6185.19 | 8157.02 |
-| **Continuous** | Fallback ($200\text{k}$ bins unified) | **1** | 10.17 | 9.81 | 13.48 | 20.45 |
-| **Continuous** | Fallback ($200\text{k}$ bins unified) | **16** | 202.36 | 173.23 | 388.05 | 625.11 |
-| **Continuous** | Fallback ($200\text{k}$ bins unified) | **65** | 955.29 | 927.16 | 1256.92 | 1566.21 |
+| Programme Length | Exact Blocks | Instances | Mean ($\mu\text{s}$) | Median ($\mu\text{s}$) | 95th % ($\mu\text{s}$) | Max ($\mu\text{s}$) |
+|:---|---:|---:|---:|---:|---:|---:|
+| **$0.5\text{ seconds}$** | `2` | **1** | 0.08 | 0.07 | 0.08 | 0.51 |
+| **$0.5\text{ seconds}$** | `2` | **16** | 0.88 | 0.74 | 1.12 | 9.90 |
+| **$0.5\text{ seconds}$** | `2` | **32** | 1.49 | 1.44 | 1.45 | 6.37 |
+| **$0.5\text{ seconds}$** | `2` | **65** | 3.49 | 2.90 | 4.20 | 37.73 |
+| **$1\text{ minute}$** | `597` | **1** | 2.24 | 1.62 | 2.07 | 57.52 |
+| **$1\text{ minute}$** | `597` | **16** | 28.59 | 25.52 | 41.69 | 192.19 |
+| **$1\text{ minute}$** | `597` | **32** | 55.79 | 50.97 | 82.13 | 198.00 |
+| **$1\text{ minute}$** | `597` | **65** | 109.71 | 104.19 | 137.99 | 179.61 |
+| **$10\text{ minutes}$** | `5,997` | **1** | 15.87 | 15.57 | 17.53 | 22.66 |
+| **$10\text{ minutes}$** | `5,997` | **16** | 263.93 | 259.26 | 300.73 | 371.48 |
+| **$10\text{ minutes}$** | `5,997` | **32** | 523.11 | 517.43 | 573.02 | 592.63 |
+| **$10\text{ minutes}$** | `5,997` | **65** | 1,263.65 | 1,201.28 | 1,698.22 | 2,555.25 |
+| **$1\text{ hour}$** | `35,997` | **1** | 106.46 | 96.26 | 162.96 | 468.09 |
+| **$1\text{ hour}$** | `35,997` | **16** | 1,647.58 | 1,551.44 | 1,834.37 | 6,307.48 |
+| **$1\text{ hour}$** | `35,997` | **32** | 3,143.12 | 3,090.91 | 3,421.48 | 5,097.30 |
+| **$1\text{ hour}$** | `35,997` | **65** | 6,450.08 | 6,358.72 | 7,071.90 | 7,778.86 |
+| **$2\text{ hours}$** | `71,997` | **1** | 210.05 | 206.36 | 252.91 | 384.07 |
+| **$2\text{ hours}$** | `71,997` | **16** | 3,427.01 | 3,269.86 | 3,629.15 | 14,714.64 |
+| **$2\text{ hours}$** | `71,997` | **32** | 6,569.94 | 6,440.23 | 7,529.39 | 9,770.51 |
+| **$2\text{ hours}$** | `71,997` | **65** | 14,999.14 | 14,073.86 | 22,332.17 | 25,915.97 |
 
-### Analysis of `getResult()` Execution Behavior
-1. **Zero Real-Time Audio Callback Impact:** `getResult()` is designed to execute strictly on the worker/UI thread under `dspMutex_`. It is never called inside `tapAudioFloat()` or JUCE `processBlock()`.
-2. **Exact Mode Complexity:** Linear scan over $N$ doubles in cache. At 2 hours ($72,000$ doubles = $576\text{ KB}$), 1 instance executes in $\approx 71.5\text{ }\mu\text{s}$ (median). For 65 instances (64 tracks + 1 master), total execution time is $\approx 5.17\text{ ms}$ (median) / $\approx 5.32\text{ ms}$ (mean).
-3. **Fallback Mode Complexity:** Scan over occupied bins in the unified 200,000-bin histogram. 1 instance executes in $\approx 9.8\text{ }\mu\text{s}$ (median), and 65 instances execute in $\approx 0.93\text{ ms}$ (median).
-
----
-
-## 4. Exact Quantified Memory Footprint
-
-Measured via `IntegratedLoudness::memoryFootprintBytes()`: **`5,376,424 B` (`~5.13 MiB`)** per instance with default `maxExactBlocks = 72,000`:
-
-| Component | Sizing | Exact Bytes | Lifetime / Allocation Timing |
-|:---|---:|---:|:---|
-| `exactBlocks_` (`72,000` `double`s, `2.0 h` exact storage) | `72,000 * 8 B` | `576,000 B` | Preallocated once in `prepare()` |
-| `bins_` (`200,000` `HistogramBin` structs, `[-70.0, +130.0] LUFS` @ 1 milli-LU) | `200,000 * 24 B` | `4,800,000 B` | Preallocated once in `prepare()` |
-| `sizeof(IntegratedLoudness)` (DF2T states, 4-slot ring, scalars) | fixed struct | `424 B` | Inline class storage |
-| **Total per instance** | — | **`5,376,424 B`** | **`0 B` allocated in `processBlock()` / `getResult()`** |
-
-- **Multi-Instance Scaling (`16 Instances`):**
-  $$16 \times 5,376,424\text{ B} = 86,022,784\text{ B} \quad (\approx 82.04\text{ MiB})$$
-- **Multi-Instance Scaling (`65 Instances = 64 TRACK + 1 MASTER`):**
-  $$65 \times 5,376,424\text{ B} = 349,467,560\text{ B} \quad (\approx 333.28\text{ MiB})$$
-  This remains strictly within the Phase 0.4.1 REV 3.10 buffer model ceiling ($360\text{ MiB}$).
-- **Audio Callback Footprint Added:** **`0 B`** (zero allocations in audio thread, worker thread, or UI thread).
+### `reset()` Cost
+- `1` instance: Mean **`0.03 us`**, Median **`0.03 us`**, p95 `0.04 us`, Max `0.09 us`
+- `16` instances: Mean **`0.13 us`**, Median **`0.13 us`**, p95 `0.13 us`, Max `0.46 us`
+- `32` instances: Mean **`0.24 us`**, Median **`0.23 us`**, p95 `0.24 us`, Max `1.70 us`
+- `65` instances: Mean **`0.45 us`**, Median **`0.44 us`**, p95 `0.45 us`, Max `2.43 us`
 
 ---
 
-## 5. Apple Silicon M1 Pro Analytical Translation & Projections
+## 4. Exact Memory Footprint & Multi-Instance Scaling
 
-1. **CPU Execution Throughput:** On Apple Silicon M1 Pro (Apple Firestorm / Icestorm cores, arm64), hardware L1 D-cache is 128 KB per core and L2 cache is 12 MB shared. Direct Form II Transposed biquads compile cleanly to NEON scalar double instructions (`fmla.2d` / `fadd.2d`). Processing time is expected to remain $\le 10\text{ ns/frame}$ per instance.
-2. **`getResult()` L2 Cache Fit:** A 2-hour exact buffer ($576\text{ KB}$) easily fits inside the M1 Pro L2 cache ($12\text{ MB}$), ensuring high-bandwidth memory traversal during gating scans.
-3. **Mandatory Native Validation:** Actual Instruments traces (`Time Profiler` and `Allocations` instruments) on Apple Silicon running Logic Pro 11 must be gathered when native Mac hardware is provisioned.
+| Metric | Exact Bytes | MiB |
+|:---|---:|---:|
+| `sizeof(IntegratedLoudness)` | `384 B` | — |
+| `exactBlocks_` (`72,000 * 8 B`, `2.0 h` active `> -70 LUFS`) | `576,000 B` | `0.549 MiB` |
+| **Per Instance Total** | **`576,384 B`** | **`0.550 MiB`** |
+| **16 Instances** | **`9,222,144 B`** | **`8.795 MiB`** |
+| **32 Instances** | **`18,444,288 B`** | **`17.590 MiB`** |
+| **65 Instances (`64 TRACK + 1 MASTER`)** | **`37,464,960 B`** | **`35.729 MiB`** |
+| **Audio Callback Heap Footprint** | **`0 B`** | **`0 MiB`** |

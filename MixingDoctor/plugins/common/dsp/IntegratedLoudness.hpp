@@ -16,14 +16,17 @@ namespace md::dsp {
  *  - NoMeasurementYet     : Valid configuration, < 400 ms contiguous audio accumulated.
  *  - SilenceOrBelowGate   : >= 1 complete 400 ms block observed, 0 blocks survived gates (-inf LUFS).
  *  - Valid                : Valid finite ITU-R BS.1770-4 Integrated Loudness (LUFS) available.
- *  - NumericalError       : Internal non-finite state / extreme energy overflow encountered.
+ *  - NumericalError       : Internal non-finite state / IEEE-754 floating-point overflow encountered.
+ *  - CapacityExceeded     : More than maxExactBlocks absolute-gated (> -70 LUFS) 400 ms blocks
+ *                           observed; engine halts exact accumulation and refuses approximate output.
  */
 enum class MeasurementStatus : uint8_t {
     InvalidConfiguration = 0,
     NoMeasurementYet,
     SilenceOrBelowGate,
     Valid,
-    NumericalError
+    NumericalError,
+    CapacityExceeded
 };
 
 /**
@@ -38,10 +41,8 @@ struct BiquadPoleInfo {
 };
 
 /**
- * Explicit calibration & resource disclosure for the configured K-weighting filterbank.
- *
- * Exposes the validated frequency range, exact unified histogram domain [-70.0, +130.0] LUFS,
- * 1 milli-LU bin resolution, and preallocated footprint.
+ * Explicit calibration & resource disclosure for the configured K-weighting filterbank
+ * and bounded exact gating storage.
  */
 struct LoudnessCalibrationInfo {
     double sampleRate = 0.0;
@@ -53,11 +54,8 @@ struct LoudnessCalibrationInfo {
     bool highFrequencyExtendedCalibrated = false;
     double max48kCurveDeviationDb50To20k = 0.0;
     std::size_t maxExactBlocks = 0;
+    double maxSupportedDurationSeconds = 0.0;
     std::size_t memoryFootprintBytes = 0;
-    double histogramMinLufs = -70.0;
-    double histogramMaxLufs = 130.0;
-    double histogramBinWidthLu = 0.001;
-    std::size_t histogramTotalBins = 200000;
 };
 
 struct IntegratedLoudnessResult {
@@ -71,19 +69,9 @@ struct IntegratedLoudnessResult {
     uint64_t absGatedBlockCount = 0;
     uint64_t relGatedBlockCount = 0;
     uint64_t nonFiniteSampleCount = 0;
-    bool usingHistogramFallback = false;
+    std::size_t maxExactBlocks = 0;
+    bool capacityExceeded = false;
     bool highFrequencyExtendedCalibrated = false;
-};
-
-/**
- * Compact histogram bin tracking energy sum, block count, and empirical minimum/maximum
- * block energies within the bin interval for exact boundary threshold classification.
- */
-struct HistogramBin {
-    double energySum = 0.0;
-    float minEnergy = std::numeric_limits<float>::infinity();
-    float maxEnergy = 0.0f;
-    uint32_t count = 0;
 };
 
 /**
@@ -98,14 +86,18 @@ struct HistogramBin {
  *  - Supported sample rates: 44100, 48000, 88200, 96000, 176400, 192000 Hz.
  *  - Supported channel layouts: Mono (1, weight G=1.0) and Stereo (2, weights G_L=G_R=1.0).
  *  - Deterministic across arbitrary callback segmentation sizes (1 .. 4096+ samples).
- *  - Bounded preallocated gating storage: exact double block energies up to maxExactBlocks
- *    (default 72,000 blocks = 2 hours), backed by a unified 200,000-bin (1 milli-LU = 0.001 LU,
- *    [-70.0, +130.0] LUFS) histogram with sub-bin min/max energy boundary classification
- *    for continuous streams exceeding maxExactBlocks.
+ *  - Mathematically exact relative loudness gating: retains every individual absolute-gated
+ *    (> -70.0 LUFS) 400 ms block energy in IEEE-754 double precision within a fixed preallocated
+ *    buffer of maxExactBlocks entries (default 72,000 blocks = 2.0 hours of active audio at
+ *    100 ms hop, 576,000 B). No histogram binning, quantization, or sub-bin interpolation.
+ *  - Explicit capacity-exceeded policy: silent/below-gate blocks (<= -70.0 LUFS) do not consume
+ *    exact gating storage; if an additional > -70.0 LUFS block arrives beyond maxExactBlocks,
+ *    no allocation occurs, no blocks are silently approximated, and status transitions to
+ *    MeasurementStatus::CapacityExceeded (-inf LUFS).
  *  - Non-finite input samples (NaN, +Inf, -Inf) are sanitized to 0.0 prior to filtering so
  *    a bad sample never poisons filter delay state or subsequent blocks.
- *  - Declared numerical domain: [-70.0, +130.0] LUFS. Blocks exceeding +130.0 LUFS or non-finite
- *    energy trigger a deterministic NumericalError status.
+ *  - True IEEE-754 double-precision overflow (non-finite filtered sample or energy sum)
+ *    deterministically transitions to MeasurementStatus::NumericalError (-inf LUFS).
  */
 class IntegratedLoudness {
 public:
@@ -119,13 +111,7 @@ public:
     static constexpr double kLoudnessOffsetDb = -0.691;
 
     static constexpr std::size_t kSubBlocksPerGatingBlock = 4; // 4 x 100 ms = 400 ms
-    static constexpr std::size_t kDefaultMaxExactBlocks = 72000; // 2 hours @ 10 hops/s
-
-    // Unified high-resolution histogram: [-70.0, +130.0] LUFS @ 0.001 LU (1 milli-LU)
-    static constexpr double kHistogramMinLufs = -70.0;
-    static constexpr double kHistogramMaxLufs = 130.0;
-    static constexpr double kHistogramBinWidthLu = 0.001;
-    static constexpr std::size_t kHistogramBins = 200000;
+    static constexpr std::size_t kDefaultMaxExactBlocks = 72000; // 2.0 hours @ 10 hops/s
 
     IntegratedLoudness() = default;
 
@@ -139,8 +125,9 @@ public:
                  std::size_t maxExactBlocks = kDefaultMaxExactBlocks);
 
     /**
-     * Clears filter delay lines, active sliding windows, and all historical gating blocks,
-     * preserving the prepared sample rate and channel configuration.
+     * Clears filter delay lines, active sliding windows, capacity-exceeded latch, and all
+     * historical gating blocks, preserving the prepared sample rate, channel count, and
+     * preallocated exact buffer capacity. Zero heap allocations.
      */
     void reset() noexcept;
 
@@ -181,6 +168,8 @@ public:
     [[nodiscard]] std::size_t channelCount() const noexcept { return channelCount_; }
     [[nodiscard]] std::size_t hopSamples() const noexcept { return hopSamples_; }
     [[nodiscard]] std::size_t blockSamples() const noexcept { return blockSamples_; }
+    [[nodiscard]] std::size_t maxExactBlocks() const noexcept { return maxExactBlocks_; }
+    [[nodiscard]] bool isCapacityExceeded() const noexcept { return capacityExceeded_; }
     [[nodiscard]] std::size_t memoryFootprintBytes() const noexcept;
 
     [[nodiscard]] static bool isSupportedSampleRate(double sampleRate) noexcept;
@@ -227,6 +216,7 @@ private:
     bool prepared_ = false;
     bool runtimeConfigError_ = false;
     bool numericalError_ = false;
+    bool capacityExceeded_ = false;
 
     double sampleRate_ = 0.0;
     std::size_t channelCount_ = 0;
@@ -247,22 +237,17 @@ private:
     std::size_t subBlockWritePos_ = 0;
     std::size_t contiguousSubBlocks_ = 0;
 
-    // Programme-long gating accumulators & bounded preallocated storage
+    // Programme-long gating accumulators & bounded preallocated exact block storage
     uint64_t totalSamplesProcessed_ = 0;
     uint64_t totalSubBlocks100ms_ = 0;
     uint64_t totalBlocks400ms_ = 0;
     uint64_t absGatedBlockCount_ = 0;
     uint64_t nonFiniteSampleCount_ = 0;
     double absGatedEnergySum_ = 0.0;
-    bool usingHistogramFallback_ = false;
+    double absGatedEnergyComp_ = 0.0;
 
     std::size_t maxExactBlocks_ = kDefaultMaxExactBlocks;
     std::vector<double> exactBlocks_;
-
-    // Unified high-resolution histogram: 200,000 bins covering [-70.0, +130.0] LUFS @ 0.001 LU
-    std::vector<HistogramBin> bins_;
-    std::size_t minOccupiedBin_ = kHistogramBins;
-    std::size_t maxOccupiedBin_ = 0;
 };
 
 } // namespace md::dsp

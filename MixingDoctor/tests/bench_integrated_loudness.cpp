@@ -87,7 +87,6 @@ void runBenchmarkCase(double sampleRate,
     const double meanNsPerFrame = (meanSec * 1e9) / static_cast<double>(totalFrames);
     const double nsPerChannelSample = meanNsPerFrame / static_cast<double>(channels);
 
-    // Measure bare while-loop chunking harness overhead without DSP work
     const SampleT* harnessSink = nullptr;
     const auto tH0 = Clock::now();
     for (int it = 0; it < iterations; ++it) {
@@ -162,17 +161,62 @@ LatencyStats benchmarkGetResultGroup(std::vector<md::dsp::IntegratedLoudness>& i
     return s;
 }
 
-void runGetResultBenchmarks() {
+LatencyStats benchmarkResetGroup(std::vector<md::dsp::IntegratedLoudness>& instances, int trials) {
+    std::vector<double> samples(static_cast<std::size_t>(trials));
+    for (int t = 0; t < trials; ++t) {
+        const auto t0 = Clock::now();
+        for (auto& inst : instances) {
+            inst.reset();
+        }
+        const auto t1 = Clock::now();
+        samples[static_cast<std::size_t>(t)] =
+            std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+    std::sort(samples.begin(), samples.end());
+    double sum = 0.0;
+    for (const double d : samples) {
+        sum += d;
+    }
+    LatencyStats s;
+    s.meanUs = sum / static_cast<double>(trials);
+    s.medianUs = samples[static_cast<std::size_t>(trials / 2)];
+    const std::size_t p95Idx = std::min(samples.size() - 1u, static_cast<std::size_t>(std::llround(trials * 0.95)));
+    s.p95Us = samples[p95Idx];
+    s.maxUs = samples.back();
+    return s;
+}
+
+void runMemoryAndCapacityReport() {
+    using md::dsp::IntegratedLoudness;
+    IntegratedLoudness eng;
+    eng.prepare(48000.0, 2);
+    const auto cal = eng.getCalibrationInfo();
+    const std::size_t perInst = cal.memoryFootprintBytes;
+
+    std::cout << "\n================================================================================\n";
+    std::cout << "=== BOUNDED EXACT GATING MEMORY & DURATION CAPACITY REPORT                   ===\n";
+    std::cout << "================================================================================\n";
+    std::cout << "  Max exact active blocks : " << cal.maxExactBlocks << " ("
+              << std::fixed << std::setprecision(1) << (cal.maxSupportedDurationSeconds / 3600.0)
+              << " hours = " << cal.maxSupportedDurationSeconds << " s continuous > -70 LUFS)\n";
+    std::cout << "  Per instance            : " << perInst << " B ("
+              << std::setprecision(3) << (static_cast<double>(perInst) / (1024.0 * 1024.0)) << " MiB)\n";
+    for (const std::size_t count : {std::size_t{16}, std::size_t{32}, std::size_t{65}}) {
+        const std::size_t total = perInst * count;
+        std::cout << "  " << std::setw(2) << count << " instances            : "
+                  << total << " B ("
+                  << (static_cast<double>(total) / (1024.0 * 1024.0)) << " MiB)\n";
+    }
+}
+
+void runGetResultAndResetBenchmarks() {
     using md::dsp::IntegratedLoudness;
 
     std::cout << "\n================================================================================\n";
-    std::cout << "=== DEDICATED getResult() LATENCY & MULTI-INSTANCE BENCHMARKS                ===\n";
+    std::cout << "=== EXACT getResult() & reset() LATENCY / MULTI-INSTANCE BENCHMARKS          ===\n";
     std::cout << "================================================================================\n";
-    std::cout << "Evaluates getResult() computation across program durations and instance scaling.\n";
-    std::cout << "Note: Executed on host Linux container (NOT Apple Silicon M1 Pro).\n";
-    std::cout << "All calls execute on background worker threads under dspMutex; 0 audio callback cost.\n\n";
+    std::cout << "Note: Executed on host Linux container (NOT Apple Silicon M1 Pro).\n\n";
 
-    // Pre-generate 1-second audio buffer of 997 Hz stereo sine (10 hops @ 48 kHz)
     constexpr double kSr = 48000.0;
     std::vector<double> block1s(48000);
     for (std::size_t i = 0; i < block1s.size(); ++i) {
@@ -184,35 +228,33 @@ void runGetResultBenchmarks() {
     struct TestCase {
         const char* label;
         int secondsOfAudio;
-        std::size_t maxExactBlocks;
         const char* modeLabel;
     };
 
     const std::vector<TestCase> testCases = {
-        {"0.5 seconds", 1, 72000, "Exact (2 blocks)"},
-        {"1 minute    ", 60, 72000, "Exact (597 blocks)"},
-        {"10 minutes  ", 600, 72000, "Exact (5,997 blocks)"},
-        {"2 hours     ", 7200, 72000, "Exact (71,997 blocks)"},
-        {"Continuous  ", 7200, 1000, "Fallback (200k bins unified)"}
+        {"0.5 seconds", 1, "Exact (2 blocks)"},
+        {"1 minute", 60, "Exact (597 blocks)"},
+        {"10 minutes", 600, "Exact (5,997 blocks)"},
+        {"1 hour", 3600, "Exact (35,997 blocks)"},
+        {"2 hours", 7200, "Exact (71,997 blocks)"}
     };
 
     std::cout << std::left
               << std::setw(15) << "Program Length"
-              << std::setw(32) << "Gating Mode & Blocks"
+              << std::setw(26) << "Gating Mode & Blocks"
               << std::setw(12) << "Instances"
               << std::setw(13) << "Mean (us)"
               << std::setw(13) << "Median (us)"
               << std::setw(13) << "95th % (us)"
               << std::setw(13) << "Max (us)"
               << "\n"
-              << std::string(111, '-') << "\n";
+              << std::string(105, '-') << "\n";
 
     for (const auto& tc : testCases) {
         IntegratedLoudness templateEngine;
-        templateEngine.prepare(kSr, 2, tc.maxExactBlocks);
+        templateEngine.prepare(kSr, 2);
 
         if (tc.secondsOfAudio == 1) {
-            // Exactly 0.5s = 24000 samples -> 2 blocks
             templateEngine.processBlock(ptrs, 24000, 2);
         } else {
             for (int sec = 0; sec < tc.secondsOfAudio; ++sec) {
@@ -220,13 +262,13 @@ void runGetResultBenchmarks() {
             }
         }
 
-        for (const int numInstances : {1, 16, 65}) {
+        for (const int numInstances : {1, 16, 32, 65}) {
             std::vector<IntegratedLoudness> instanceGroup(static_cast<std::size_t>(numInstances), templateEngine);
             const LatencyStats stats = benchmarkGetResultGroup(instanceGroup, 100);
 
             std::cout << std::left
                       << std::setw(15) << tc.label
-                      << std::setw(32) << tc.modeLabel
+                      << std::setw(26) << tc.modeLabel
                       << std::setw(12) << numInstances
                       << std::fixed << std::setprecision(2)
                       << std::setw(13) << stats.meanUs
@@ -236,12 +278,25 @@ void runGetResultBenchmarks() {
                       << "\n";
         }
     }
+
+    std::cout << "\n--- reset() Cost ---\n";
+    for (const int numInstances : {1, 16, 32, 65}) {
+        IntegratedLoudness templateEngine;
+        templateEngine.prepare(kSr, 2);
+        std::vector<IntegratedLoudness> instanceGroup(static_cast<std::size_t>(numInstances), templateEngine);
+        const LatencyStats rs = benchmarkResetGroup(instanceGroup, 200);
+        std::cout << "  reset() x" << std::setw(2) << numInstances
+                  << " | Mean=" << std::setw(6) << rs.meanUs
+                  << " us | Median=" << std::setw(6) << rs.medianUs
+                  << " us | p95=" << std::setw(6) << rs.p95Us
+                  << " us | Max=" << std::setw(6) << rs.maxUs << " us\n";
+    }
 }
 
 } // namespace
 
 int main() {
-    std::cout << "=== MIXING DOCTOR IntegratedLoudness Benchmark (Step 1 Corrected) ===\n";
+    std::cout << "=== MIXING DOCTOR IntegratedLoudness Benchmark (Step 1 Exact Gating) ===\n";
     std::cout << "Note: Host CPU measurements reflect execution hardware only (NOT Apple M1 Pro).\n\n";
 
     constexpr double kStreamSec = 10.0;
@@ -263,8 +318,8 @@ int main() {
     std::cout << "\n--- float64 vs float32 @ 192 kHz (Stereo, 512 blk) ---\n";
     runBenchmarkCase<double>(192000.0, 2, 512, kStreamSec, kIterations);
 
-    // Dedicated getResult() benchmark
-    runGetResultBenchmarks();
+    runMemoryAndCapacityReport();
+    runGetResultAndResetBenchmarks();
 
     return 0;
 }
