@@ -22,6 +22,7 @@ private:
     TrackUiSnapshot snapshot_;
     juce::ComboBox groupSelector_;
     juce::TextButton resetLoudnessButton_{"Reset"};
+    juce::TextButton resetTruePeakButton_{"Reset"};
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TrackPluginEditor)
 };

@@ -6,6 +6,7 @@
 #include "md/Protocol.hpp"
 #include "md/RuntimeLifecycle.hpp"
 #include "md/SpscAudioRingBuffer.hpp"
+#include "md/TruePeakTelemetry.hpp"
 #include "md/UdsTransport.hpp"
 #include "md/Uuid.hpp"
 
@@ -48,6 +49,7 @@ struct TrackUiSnapshot {
     uint64_t droppedTxPackets = 0;
     uint64_t uidReassignedCount = 0;
     LoudnessTelemetrySnapshot loudness{};
+    TruePeakTelemetrySnapshot truePeak{};
 };
 
 /**
@@ -87,6 +89,7 @@ public:
 
     void setLoudnessMaxExactBlocks(std::size_t maxExactBlocks);
     void resetLoudnessMeasurement();
+    void resetTruePeakMeasurement();
 
     void setSessionGroup(uint16_t sessionGroupId);
     void setTrackMetadata(const std::string& name,
@@ -143,7 +146,8 @@ private:
     void stopWorker() noexcept;
     [[nodiscard]] bool isOnWorkerThread() const noexcept;
     void workerLoop();
-    [[nodiscard]] std::size_t drainRingLocked(bool feedLoudness = true) const noexcept;
+    [[nodiscard]] std::size_t drainRingLocked(bool feedLoudness = true,
+                                              bool feedTruePeak = true) const noexcept;
     void drainAudioForSnapshot() const;
     [[nodiscard]] bool hasPendingControlWorkLocked() const noexcept;
     [[nodiscard]] bool sendRegistration();
@@ -157,6 +161,7 @@ private:
     void handleServerPacket(const RawPacket& pkt);
     void updateSnapshotFromResult(const AnalysisResult& res,
                                   const LoudnessTelemetrySnapshot& loudnessSnap,
+                                  const TruePeakTelemetrySnapshot& truePeakSnap,
                                   const PlayheadSnapshot& ph,
                                   std::size_t localChannels) const;
 
@@ -210,6 +215,7 @@ private:
     mutable SpscAudioRingBuffer ring_;
     mutable BasicAnalyzer analyzer_;
     mutable LoudnessAnalysisHost loudnessHost_;
+    mutable TruePeakAnalysisHost truePeakHost_;
     mutable std::size_t maxQueueOccupancyFrames_ = 0;
     mutable std::vector<float> drainL_;
     mutable std::vector<float> drainR_;

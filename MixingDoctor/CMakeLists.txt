@@ -26,6 +26,7 @@ endif()
 
 add_library(MixingDoctorDsp STATIC
     plugins/common/dsp/IntegratedLoudness.cpp
+    plugins/common/dsp/TruePeak.cpp
 )
 
 target_include_directories(MixingDoctorDsp

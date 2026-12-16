@@ -6,6 +6,7 @@
 #include "md/RuntimeLifecycle.hpp"
 #include "md/SessionRegistry.hpp"
 #include "md/SpscAudioRingBuffer.hpp"
+#include "md/TruePeakTelemetry.hpp"
 #include "md/UdsTransport.hpp"
 
 #include <array>
@@ -39,6 +40,7 @@ struct MasterUiSnapshot {
     uint16_t numChannels = 2;
     uint64_t droppedAudioSamples = 0;
     LoudnessTelemetrySnapshot loudness{};
+    TruePeakTelemetrySnapshot truePeak{};
     SessionSnapshot session{};
 };
 
@@ -80,6 +82,7 @@ public:
 
     void setLoudnessMaxExactBlocks(std::size_t maxExactBlocks);
     void resetLoudnessMeasurement();
+    void resetTruePeakMeasurement();
 
     // Real-time audio thread entry points (lock-free atomic, zero heap allocations, read-only on audio pointers)
     void tapAudioFloat(const float* const* channelPtrs,
@@ -119,7 +122,8 @@ private:
     void stopWorker() noexcept;
     [[nodiscard]] bool isOnWorkerThread() const noexcept;
     void workerLoop();
-    [[nodiscard]] std::size_t drainRingLocked(bool feedLoudness = true) const noexcept;
+    [[nodiscard]] std::size_t drainRingLocked(bool feedLoudness = true,
+                                              bool feedTruePeak = true) const noexcept;
     void refreshSnapshot() const;
 
     const uint32_t serverPid_;
@@ -152,6 +156,7 @@ private:
     mutable SpscAudioRingBuffer ring_;
     mutable BasicAnalyzer analyzer_;
     mutable LoudnessAnalysisHost loudnessHost_;
+    mutable TruePeakAnalysisHost truePeakHost_;
     mutable std::size_t maxQueueOccupancyFrames_ = 0;
     mutable std::vector<float> drainL_;
     mutable std::vector<float> drainR_;

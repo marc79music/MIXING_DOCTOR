@@ -1,6 +1,7 @@
 #pragma once
 
 #include "md/LoudnessTelemetry.hpp"
+#include "md/TruePeakTelemetry.hpp"
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
@@ -28,6 +29,13 @@ struct LoudnessDisplayInfo {
     std::string valueText;
     std::string statusText;
     uint32_t accentHex = kTextMuted;
+};
+
+struct TruePeakDisplayInfo {
+    std::string valueText;
+    std::string statusText;
+    uint32_t accentHex = kTextMuted;
+    uint32_t valueHex = kTextPrimary;
 };
 
 inline juce::Font makeFont(float height, bool bold = false, bool mono = false) {
@@ -92,6 +100,57 @@ inline LoudnessDisplayInfo formatLoudnessDisplay(const md::LoudnessTelemetrySnap
         case dsp::MeasurementStatus::InvalidConfiguration:
         default:
             return {"-- LUFS", "UNSUPPORTED FORMAT", kAccentRed};
+    }
+}
+
+inline std::string formatDbtp(double dbtp) {
+    if (!std::isfinite(dbtp)) {
+        return "-- dBTP";
+    }
+    double rounded = std::round(dbtp * 10.0) / 10.0;
+    if (std::abs(rounded) < 0.05) {
+        rounded = 0.0;
+    }
+    std::ostringstream oss;
+    if (rounded > 0.0) {
+        oss << '+';
+    }
+    oss << std::fixed << std::setprecision(1) << rounded << " dBTP";
+    return oss.str();
+}
+
+inline TruePeakDisplayInfo formatTruePeakDisplay(const md::TruePeakTelemetrySnapshot& snap) {
+    if (!snap.formatSupported ||
+        snap.status == dsp::MeasurementStatus::InvalidConfiguration) {
+        return {"-- dBTP", "UNSUPPORTED FORMAT", kAccentRed, kTextMuted};
+    }
+    if (snap.status == dsp::MeasurementStatus::NumericalError) {
+        return {"-- dBTP", "NUMERICAL ERROR", kAccentRed, kTextMuted};
+    }
+
+    const uint32_t valueCol =
+        !std::isfinite(snap.maxTruePeakDbtp)
+            ? kTextMuted
+            : (snap.maxTruePeakDbtp > 0.05
+                   ? kAccentRed
+                   : (snap.maxTruePeakDbtp >= -1.05 ? kAccentAmber : kTextPrimary));
+
+    if (snap.analysisGapDetected) {
+        return {formatDbtp(snap.maxTruePeakDbtp), "ANALYSIS GAP", kAccentAmber, valueCol};
+    }
+    switch (snap.status) {
+        case dsp::MeasurementStatus::SilenceOrBelowGate:
+            return {"-- dBTP", "NO SIGNAL", kTextMuted, kTextMuted};
+        case dsp::MeasurementStatus::NoMeasurementYet:
+            return {"-- dBTP", "MEASURING...", kAccentBlue, kTextPrimary};
+        case dsp::MeasurementStatus::Valid:
+            return {formatDbtp(snap.maxTruePeakDbtp), "MEASURING...", kAccentGreen, valueCol};
+        case dsp::MeasurementStatus::NumericalError:
+            return {"-- dBTP", "NUMERICAL ERROR", kAccentRed, kTextMuted};
+        case dsp::MeasurementStatus::CapacityExceeded:
+        case dsp::MeasurementStatus::InvalidConfiguration:
+        default:
+            return {"-- dBTP", "UNSUPPORTED FORMAT", kAccentRed, kTextMuted};
     }
 }
 

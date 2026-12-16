@@ -1,0 +1,231 @@
+================================================================================
+MIXING DOCTOR — PHASE 0.4.1 — STEP 3 FINAL TECHNICAL AUDIT & VERIFICATION REPORT
+ITU-R BS.1770-4 Annex 2 True Peak (dBTP) Engine & TRACK / MASTER Integration
+================================================================================
+
+Repository URL      : https://github.com/marc79music/MIXING_DOCTOR
+Target Branch       : main
+Baseline Commit     : 0ffb949c1e5831d77862d67d779598ab2d2cd9d7
+                      (feat(core): integrate BS.1770-4 LUFS-I loudness telemetry into MasterRuntime)
+Workspace State     : Container workspace without .git metadata directory (local changes not pushed)
+Verification Host   : Linux x86_64 (GCC g++ 12.2.0, Bash, Python 3)
+Target Platform     : macOS Apple Silicon (M1 Pro), JUCE 9.0.6, C++20, Logic Pro 11, AUv2
+Deliverable Archive : public/MIXING-DOCTOR-PHASE0.4.1-STEP3-TRUE-PEAK-FINAL.zip
+Archive SHA-256     : a52a9925d7ff6a215d5bed64f67ce6de084e2252d214c4829e13e3deb86e4b45
+Archive File Count  : 150 source/build/doc/script/test files (654 KiB compressed, 1,900,404 B uncompressed)
+
+--------------------------------------------------------------------------------
+1. EXECUTIVE SUMMARY & COMPLIANCE VERDICT
+--------------------------------------------------------------------------------
+Phase 0.4.1 Step 3 implements and integrates a standards-based ITU-R BS.1770-4
+Annex 2 True Peak (md::dsp::TruePeak) measurement engine into both MIXING DOCTOR
+TRACK and MIXING DOCTOR MASTER plugins while preserving all Phase 0.3.3 UDS IPC
+features, Step 1 LUFS-I behavior, Step 2 runtime telemetry contracts, zero-latency
+bit-transparent audio pass-through, and strict independent MASTER bus measurement.
+
+VERDICT (LINUX AUTOMATED VERIFICATION): PASS
+- All 18 Release -O2 C++ test suites (-Wall -Wextra -Wpedantic -Wconversion -Werror): PASS
+- Release -O3 DSP/Integration tests & benchmarks: PASS
+- ASan + UBSan (8 suites): PASS (0 errors / 0 leaks)
+- ThreadSanitizer (6 concurrency suites, detect_deadlocks=1): PASS (0 races / 0 deadlocks)
+- Mock-JUCE Syntax Verification (all 4 plugin TUs, -Werror) + UI formatting tests: PASS
+- Installer & Shell Scripts (bash -n, 13/13 installer harness cases): PASS
+- Python ITU-R BS.1770-4 Table 4 & float32 SPSC precision audit: PASS
+
+VERDICT (NATIVE MACOS / LOGIC PRO 11): PENDING MACOS VALIDATION
+CMake >= 3.22, JUCE 9.0.6 SDK, AppleClang, Xcode, auval, and Logic Pro 11 are not
+present in this Linux container. Native AUv2 builds, auval validation, and live
+Logic Pro 11 validation must be executed on Apple Silicon macOS using
+scripts/build_step0_3.sh, scripts/install_step0_3.sh, and LOGIC_PRO_TESTING_GUIDE.md.
+
+--------------------------------------------------------------------------------
+2. ARCHITECTURAL, DSP & REAL-TIME SAFETY SUMMARY
+--------------------------------------------------------------------------------
+2.1 Preserved AU Component Identifiers, Protocol V1 & Step 1 DSP
+- TRACK AUv2  : type='aufx', subtype='Mdtr', manufacturer='MxDr',
+                bundle='com.mixingdoctor.track', product="MIXING DOCTOR TRACK"
+- MASTER AUv2 : type='aufx', subtype='Mdms', manufacturer='MxDr',
+                bundle='com.mixingdoctor.master', product="MIXING DOCTOR MASTER"
+- Protocol V1 : MixingDoctor/core/include/md/Protocol.hpp completely unmodified
+                (16 / 120 / 104 / 112 / 48 / 32 byte static_assert layouts).
+- Step 1 DSP  : MixingDoctor/plugins/common/dsp/IntegratedLoudness.{hpp,cpp}
+                unmodified.
+
+2.2 ITU-R BS.1770-4 Annex 2 True Peak Engine (md::dsp::TruePeak)
+- Location    : MixingDoctor/plugins/common/dsp/TruePeak.{hpp,cpp}
+- Footprint   : 472 bytes fixed (zero dynamic heap allocations during prepare/process/reset).
+- Polyphase   : Exact ITU-R BS.1770-4 Annex 2 Table 4 48-tap 4-phase equiripple
+                FIR filter (4 phases x 12 taps, double precision; verified exact
+                integers * 2^-13, p3=rev(p0), p2=rev(p1), -39.85 dB stopband
+                attenuation over [0.583..2.0*Fs], +-0.11 dB passband ripple).
+- Sample Peak : Evaluates std::max(|x[n]|, max phase output) per sample, ensuring
+                TruePeak >= SamplePeak even on 1-sample impulses and near-Nyquist
+                tones where the even Type-II symmetric phases peak at 0.97216796875.
+- Delay Line  : Mirrored 24-double circular delay line per channel (zero per-sample
+                memmove/shift; supports 44.1 kHz to 192 kHz, mono & stereo).
+- Safety      : Non-finite input detection latches NumericalError without corrupting
+                valid channel maxima; resetDiscontinuity() flushes delay history
+                while preserving accumulated max True Peak across loops/seeks/pauses.
+- Scope Lock  : Strictly BS.1770-4 Annex 2 True Peak only (no LRA, crest factor,
+                transient/spectral/AI analysis, or Protocol V2 extensions).
+
+2.3 Audio Callback & Shared Worker Architecture
+- Zero audio-thread DSP: TrackRuntime and MasterRuntime reuse the existing
+  lock-free, allocation-free SpscAudioRingBuffer and existing worker thread
+  serialized under dspMutex_ (zero new threads, zero new mutexes).
+- float32 SPSC Transport Justification: Verified numerically in Python across
+  0 dBFS to -140 dBFS that float32 SPSC sample transport introduces <= 4.366e-7
+  dBTP worst-case delta vs direct double True Peak (>200,000x margin below the
+  0.1 dBTP display resolution), avoiding doubling ring buffer RAM (~291 MiB delta
+  RSS at 64 TRACK + 1 MASTER vs ~580+ MiB).
+- Worker Telemetry Host: MixingDoctor/core/include/md/TruePeakTelemetry.hpp defines
+  TruePeakTelemetrySnapshot and TruePeakAnalysisHost. Blocks with !isPlaying()
+  or isBypassed() are excluded; pause/bypass/overflow/seek/loop transitions
+  trigger resetDiscontinuity() so transient step impulses do not leak false peaks.
+- Independent Metric Resets: resetTruePeakMeasurement() drains pending ring frames
+  into loudnessHost_ via drainRingLocked(true, false) before resetting
+  truePeakHost_; resetLoudnessMeasurement() drains into truePeakHost_ via
+  drainRingLocked(false, true) before resetting loudnessHost_. Neither reset drops
+  queued audio belonging to the other meter.
+
+2.4 Minimalist UI & Independent Resets
+- TrackPluginEditor (450x432) and MasterPluginEditor (720x578, min 620x475) add a
+  True Peak (dBTP) card displaying monospace dBTP readout (e.g., "-1.2 dBTP" /
+  "-- dBTP"), 5 explicit status tags ("MEASURING...", "NO SIGNAL", "ANALYSIS GAP",
+  "UNSUPPORTED FORMAT", "NUMERICAL ERROR"), and an independent "Reset" button.
+- MasterPluginEditor and MasterRuntime measure MASTER Stereo Out True Peak strictly
+  from MASTER's own audio bus without aggregating TRACK telemetry or requiring IPC.
+
+--------------------------------------------------------------------------------
+3. COMPLETE FILE CHANGE INVENTORY
+--------------------------------------------------------------------------------
+Created:
+  - MixingDoctor/plugins/common/dsp/TruePeak.hpp
+  - MixingDoctor/plugins/common/dsp/TruePeak.cpp
+  - MixingDoctor/core/include/md/TruePeakTelemetry.hpp
+  - MixingDoctor/tests/test_true_peak.cpp
+  - MixingDoctor/tests/test_step3_true_peak_integration.cpp
+  - MixingDoctor/tests/bench_step3_true_peak.cpp
+  - MixingDoctor/docs/PHASE0_4_1_STEP3_TRUE_PEAK.md
+  - public/MIXING-DOCTOR-PHASE0.4.1-STEP3-TRUE-PEAK-FINAL.zip
+  - public/MixingDoctor-Phase0.4.1-Step3-FINAL-AUDIT-REPORT.txt
+
+Modified:
+  - MixingDoctor/CMakeLists.txt
+  - MixingDoctor/core/include/md/TrackRuntime.hpp
+  - MixingDoctor/core/src/TrackRuntime.cpp
+  - MixingDoctor/core/include/md/MasterRuntime.hpp
+  - MixingDoctor/core/src/MasterRuntime.cpp
+  - MixingDoctor/plugins/common/MixingDoctorUi.hpp
+  - MixingDoctor/plugins/track/TrackPluginEditor.{hpp,cpp}
+  - MixingDoctor/plugins/master/MasterPluginEditor.{hpp,cpp}
+  - MixingDoctor/tests/CMakeLists.txt (also removed pre-existing duplicate Step 2 test/bench target lines 70-78)
+  - MixingDoctor/scripts/package_zip.sh
+  - MixingDoctor/BUILD_INSTRUCTIONS.md
+  - MixingDoctor/LOGIC_PRO_TESTING_GUIDE.md (added Test 9)
+
+--------------------------------------------------------------------------------
+4. VERIFICATION MATRIX & EXECUTED TEST RESULTS (LINUX x86_64)
+--------------------------------------------------------------------------------
+4.1 Release -O2 (-std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Werror):
+  ALL 18 TESTS PASSED:
+   1.  test_protocol_layout               : PASS
+   2.  test_uuid                          : PASS
+   3.  test_spsc_ring_buffer              : PASS
+   4.  test_basic_analyzer                : PASS
+   5.  test_session_registry              : PASS
+   6.  test_uds_transport                 : PASS
+   7.  test_audio_integrity               : PASS (0 allocs, bit-exact RT pass-through)
+   8.  test_plugin_runtime                : PASS
+   9.  test_runtime_lifecycle             : PASS
+   10. test_registration_race             : PASS
+   11. test_plugin_state_lifecycle        : PASS
+   12. test_playhead_snapshot             : PASS
+   13. test_uds_lifecycle                 : PASS
+   14. test_ipc_multiprocess              : PASS
+   15. test_integrated_loudness           : PASS
+   16. test_step2_lufs_integration        : PASS
+   17. test_true_peak                     : PASS (48-tap direct-convolution oracle,
+                                            DC/impulses/(Fs/4+pi/4)/{+1,+1,-1,-1}/
+                                            {-1,-1,+1,+1}/multi-tone stereo, block splits
+                                            1..1024, float32 vs double <1e-5 dBTP,
+                                            discontinuity reset, non-finite guard,
+                                            AllocationGuard = 0)
+   18. test_step3_true_peak_integration   : PASS (all 5 statuses, 0 allocs & bit-exact
+                                            RT path on Track & Master, independent
+                                            LUFS-I vs True Peak resets, pause/bypass/
+                                            seek/loop discontinuities, overflow ANALYSIS GAP,
+                                            2-track & 16-track isolation, MASTER 0-track &
+                                            GroupConflict independence)
+
+4.2 Release -O3 (-std=c++20 -O3 -Wall -Wextra -Wpedantic -Wconversion -Werror):
+  - test_true_peak                        : PASS
+  - test_integrated_loudness              : PASS
+  - test_step2_lufs_integration           : PASS
+  - test_step3_true_peak_integration      : PASS
+  - bench_step3_true_peak                 : PASS (see Section 5)
+
+4.3 AddressSanitizer + UndefinedBehaviorSanitizer (-O1 -g -fsanitize=address,undefined):
+  ALL 8 EXECUTABLES PASSED (0 errors / 0 leaks):
+  - test_true_peak, test_integrated_loudness, test_step2_lufs_integration,
+    test_step3_true_peak_integration, test_audio_integrity, test_spsc_ring_buffer,
+    test_runtime_lifecycle, test_uds_lifecycle
+
+4.4 ThreadSanitizer (-O1 -g -fsanitize=thread, detect_deadlocks=1 halt_on_error=1):
+  ALL 6 EXECUTABLES PASSED (0 data races / 0 deadlocks):
+  - test_step3_true_peak_integration, test_step2_lufs_integration,
+    test_runtime_lifecycle, test_registration_race, test_plugin_state_lifecycle,
+    test_uds_lifecycle
+
+4.5 JUCE Plugin Syntax & UI Formatting Verification:
+  - Mock-JUCE headers (-std=c++20 -fsyntax-only -Wall -Wextra -Wpedantic -Wconversion -Werror):
+    TrackPluginProcessor.cpp, TrackPluginEditor.cpp, MasterPluginProcessor.cpp,
+    MasterPluginEditor.cpp all PASSED (0 warnings / 0 errors).
+  - Standalone UI formatter verification: verified formatDbtp() & formatTruePeakDisplay()
+    across all 5 required statuses ("MEASURING...", "NO SIGNAL", "ANALYSIS GAP",
+    "UNSUPPORTED FORMAT", "NUMERICAL ERROR").
+
+4.6 Shell Scripts & Installer Harness:
+  - bash -n MixingDoctor/scripts/*.sh        : PASS
+  - bash MixingDoctor/tests/test_install_step0_3.sh : PASS (passed=13 failed=0)
+
+--------------------------------------------------------------------------------
+5. BENCHMARK RESULTS (-O3, LINUX x86_64 CONTAINER, NOT APPLE SILICON)
+--------------------------------------------------------------------------------
+5.1 Standalone TruePeak Throughput (sizeof(TruePeak) = 472 bytes, mono/stereo sweep):
+  -  44.1 kHz : 435.04x RT (0.23% 1-core)
+  -  48.0 kHz : 389.42x RT (0.26% 1-core)
+  -  88.2 kHz : 222.23x RT (0.45% 1-core)
+  -  96.0 kHz : 199.60x RT (0.50% 1-core)
+  - 176.4 kHz : 103.95x RT (0.96% 1-core)
+  - 192.0 kHz :  98.38x RT (1.02% 1-core)
+
+5.2 Worker Thread Combined Cost (FFT/RMS/Peak + BS.1770-4 LUFS-I + True Peak):
+  -  48.0 kHz : 1.10% CPU (91.30x RT), 0 queue drops
+  -  96.0 kHz : 2.17% CPU (46.00x RT), 0 queue drops
+  - 192.0 kHz : 4.15% CPU (24.08x RT), 0 queue drops
+
+5.3 Multi-Instance Scaling (48 kHz, 512 frames):
+  -  1 TRACK + 1 MASTER : 1s-audio tap = 0.11 ms | deltaRSS =   3.69 MiB | master_dBTP = -5.93
+  - 16 TRACK + 1 MASTER : 1s-audio tap = 1.30 ms | deltaRSS =  83.40 MiB | master_dBTP = -5.93
+  - 32 TRACK + 1 MASTER : 1s-audio tap = 2.23 ms | deltaRSS = 150.73 MiB | master_dBTP = -5.93
+  - 64 TRACK + 1 MASTER : 1s-audio tap = 5.02 ms | deltaRSS = 291.01 MiB | master_dBTP = -5.93
+
+--------------------------------------------------------------------------------
+6. ITEMS NOT EXECUTED ON THIS HOST (NATIVE MACOS VALIDATION REQUIRED)
+--------------------------------------------------------------------------------
+The following checks require an Apple Silicon macOS environment with Xcode,
+CMake >= 3.22, JUCE 9.0.6, auval, and Logic Pro 11:
+  1. CMake configure + Release AUv2 bundle compilation (`./scripts/build_step0_3.sh`).
+  2. Real macOS installation (`./scripts/install_step0_3.sh`) and `auval` checks:
+       auval -v aufx Mdtr MxDr
+       auval -v aufx Mdms MxDr
+  3. Live Logic Pro 11 validation per MixingDoctor/LOGIC_PRO_TESTING_GUIDE.md
+     (including Tests 1-8 plus Step 3 Test 9: True Peak precision, independent
+     LUFS-I vs True Peak Reset buttons, cycle/seek stability, multi-track vs
+     MASTER Stereo Out independence).
+  4. Native Apple M1 Pro CPU/RSS profiling.
+
+================================================================================
+END OF REPORT
+================================================================================

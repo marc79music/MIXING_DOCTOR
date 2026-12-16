@@ -1,6 +1,6 @@
-# MIXING DOCTOR — Logic Pro 11 Testing Guide (Phase 0.4.1 Step 2)
+# MIXING DOCTOR — Logic Pro 11 Testing Guide (Phase 0.4.1 Step 3)
 
-> **Important:** Phase 0.4.1 Step 2 (`IntegratedLoudness` BS.1770-4 LUFS-I integration into TRACK and MASTER) has been compiled and verified on Linux against all automated DSP, real-time safety, lifecycle, concurrency, and installer suites, but has **NOT** yet been compiled or validated natively on Apple Silicon macOS with JUCE 9.0.6, `auval`, or Logic Pro 11. Native macOS and Logic Pro validation remains **PENDING MACOS VALIDATION**.
+> **Important:** Phase 0.4.1 Step 3 (ITU-R BS.1770-4 True Peak `dBTP` engine and TRACK/MASTER integration, building on Step 1 & Step 2) has been compiled and verified on Linux against all automated DSP, real-time safety, lifecycle, concurrency, and installer suites, but has **NOT** yet been compiled or validated natively on Apple Silicon macOS with JUCE 9.0.6, `auval`, or Logic Pro 11. Native macOS and Logic Pro validation remains **PENDING MACOS VALIDATION**.
 
 ## Pre-Flight: AU Validation
 Run in Terminal after `./scripts/install_step0_3.sh`:
@@ -72,3 +72,11 @@ Verify `./scripts/install_step0_3.sh` exits `0` (not `2`) and both return `AU VA
 6. **MASTER Independence:** Insert MASTER on Stereo Out **without any TRACK plugin in the session** (and during `GROUP CONFLICT`) -> verify MASTER still measures Stereo Out LUFS-I accurately from its own audio bus.
 7. **Track Duplication:** Duplicate a track (`Cmd+D`) with TRACK inserted -> verify both tracks display distinct persistent UIDs and measure independent LUFS-I values.
 8. **State Persistence Scope:** Save and reopen the project -> verify session Group and UID restore cleanly, while Integrated Loudness begins fresh at `-- LUFS` (transient LUFS state is not serialized into `.logicx`).
+
+### Test 9: Phase 0.4.1 Step 3 — True Peak (dBTP) Verification in Logic Pro 11
+1. **Digital Silence (`NO SIGNAL`):** Before playback or when feeding digital zero during playback, verify `MAX TRUE PEAK (dBTP)` displays `-- dBTP` (with `NO SIGNAL` once zero frames arrive, or `MEASURING...` prior to audio).
+2. **Inter-Sample Peak Catch:** Play a `-3.0 dBFS` 12 kHz (`Fs/4`) 45°-shifted sine or clipped brickwall limiter output through TRACK -> MASTER. Verify `MAX TRUE PEAK (dBTP)` captures inter-sample peaks `~ +0.1 dBTP` above the `-3.0 dBFS` sample peak and matches Logic's True Peak meter within `<= 0.1 dBTP`.
+3. **Bypass, Pause & Seek Stability:** Stop playback -> `MAX TRUE PEAK` holds the session maximum until reset. Seek or Cycle-loop over loud/quiet sections and toggle AU bypass -> verify bypassed audio does not update True Peak and filter delay lines reset cleanly across discontinuities without losing the valid session maximum or creating phantom spikes.
+4. **Independent Reset Controls:** Click **Reset** on the `MAX TRUE PEAK` card -> verify True Peak resets to `-- dBTP` (`MEASURING...`) while `INTEGRATED LOUDNESS (LUFS-I)` remains intact; click **Reset** on `INTEGRATED LOUDNESS` -> verify True Peak remains intact.
+5. **MASTER Independence & Track Isolation:** Remove or mute all TRACK instances or trigger `GROUP CONFLICT` on a second MASTER -> verify MASTER computes Stereo Out True Peak strictly from its own audio bus (`0` IPC coupling). Duplicate tracks (`Cmd+D`) and verify independent TRACK True Peak readouts.
+6. **64-bit Summing Toggle:** Toggle Logic's 64-bit precision processing setting (if active) -> verify identical True Peak values within `0.1 dBTP` (`< 1e-5 dBTP` mathematically) with zero audio glitches.

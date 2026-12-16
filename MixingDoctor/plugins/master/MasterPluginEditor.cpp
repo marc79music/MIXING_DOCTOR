@@ -9,8 +9,8 @@ MasterPluginEditor::MasterPluginEditor(MasterPluginProcessor& processor)
     : AudioProcessorEditor(&processor),
       processor_(processor) {
     setResizable(true, true);
-    setResizeLimits(620, 410, 1120, 880);
-    setSize(720, 515);
+    setResizeLimits(620, 475, 1120, 940);
+    setSize(720, 578);
 
     groupSelector_.addItem("Group 1", 1);
     groupSelector_.addItem("Group 2", 2);
@@ -39,6 +39,15 @@ MasterPluginEditor::MasterPluginEditor(MasterPluginProcessor& processor)
         repaint();
     };
     addAndMakeVisible(resetLoudnessButton_);
+
+    resetTruePeakButton_.setColour(juce::TextButton::buttonColourId, juce::Colour(ui::kBgInset));
+    resetTruePeakButton_.setColour(juce::TextButton::textColourOffId, juce::Colour(ui::kTextPrimary));
+    resetTruePeakButton_.onClick = [this] {
+        processor_.runtime().resetTruePeakMeasurement();
+        snapshot_ = processor_.runtime().snapshot();
+        repaint();
+    };
+    addAndMakeVisible(resetTruePeakButton_);
 
     trackList_.setModel(this);
     trackList_.setRowHeight(48);
@@ -74,7 +83,8 @@ void MasterPluginEditor::timerCallback() {
 void MasterPluginEditor::resized() {
     groupSelector_.setBounds(getWidth() - 122, 16, 104, 26);
     resetLoudnessButton_.setBounds(getWidth() - 88, 166, 62, 24);
-    trackList_.setBounds(14, 214, getWidth() - 28, std::max(120, getHeight() - 248));
+    resetTruePeakButton_.setBounds(getWidth() - 88, 230, 62, 24);
+    trackList_.setBounds(14, 278, getWidth() - 28, std::max(120, getHeight() - 312));
 }
 
 int MasterPluginEditor::getNumRows() {
@@ -314,6 +324,41 @@ void MasterPluginEditor::paint(juce::Graphics& g) {
                                              22.0f),
                       juce::String(lufsInfo.statusText),
                       juce::Colour(lufsInfo.accentHex));
+
+    // Master Bus Max True Peak (BS.1770-4) Card
+    auto tpCard = juce::Rectangle<float>(bounds.getX(), 214.0f, bounds.getWidth(), 54.0f);
+    g.setColour(juce::Colour(ui::kBgPanel));
+    g.fillRoundedRectangle(tpCard, 8.0f);
+    g.setColour(juce::Colour(ui::kBorderSubtle));
+    g.drawRoundedRectangle(tpCard, 8.0f, 1.0f);
+
+    const ui::TruePeakDisplayInfo tpInfo = ui::formatTruePeakDisplay(snapshot_.truePeak);
+
+    g.setColour(juce::Colour(ui::kTextSecondary));
+    g.setFont(ui::makeFont(11.0f, true, false));
+    g.drawText("MASTER BUS MAX TRUE PEAK (dBTP)",
+               static_cast<int>(tpCard.getX() + 12.0f),
+               static_cast<int>(tpCard.getY() + 7.0f),
+               300,
+               14,
+               juce::Justification::centredLeft);
+
+    g.setColour(juce::Colour(tpInfo.valueHex));
+    g.setFont(ui::makeFont(20.0f, true, true));
+    g.drawText(juce::String(tpInfo.valueText),
+               static_cast<int>(tpCard.getX() + 12.0f),
+               static_cast<int>(tpCard.getY() + 23.0f),
+               160,
+               24,
+               juce::Justification::centredLeft);
+
+    ui::drawStatusTag(g,
+                      juce::Rectangle<float>(tpCard.getX() + 180.0f,
+                                             tpCard.getY() + 22.0f,
+                                             164.0f,
+                                             22.0f),
+                      juce::String(tpInfo.statusText),
+                      juce::Colour(tpInfo.accentHex));
 
     // Empty-state overlay inside list box bounds when 0 tracks connected
     if (trackCount == 0) {

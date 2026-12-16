@@ -8,7 +8,7 @@ namespace md::plugin {
 TrackPluginEditor::TrackPluginEditor(TrackPluginProcessor& processor)
     : AudioProcessorEditor(&processor),
       processor_(processor) {
-    setSize(450, 358);
+    setSize(450, 432);
 
     groupSelector_.addItem("Group 1", 1);
     groupSelector_.addItem("Group 2", 2);
@@ -38,6 +38,15 @@ TrackPluginEditor::TrackPluginEditor(TrackPluginProcessor& processor)
     };
     addAndMakeVisible(resetLoudnessButton_);
 
+    resetTruePeakButton_.setColour(juce::TextButton::buttonColourId, juce::Colour(ui::kBgInset));
+    resetTruePeakButton_.setColour(juce::TextButton::textColourOffId, juce::Colour(ui::kTextPrimary));
+    resetTruePeakButton_.onClick = [this] {
+        processor_.runtime().resetTruePeakMeasurement();
+        snapshot_ = processor_.runtime().snapshot();
+        repaint();
+    };
+    addAndMakeVisible(resetTruePeakButton_);
+
     snapshot_ = processor_.runtime().snapshot();
     groupSelector_.setSelectedId(std::clamp<int>(snapshot_.sessionGroupId, 1, 4),
                                  juce::dontSendNotification);
@@ -62,6 +71,7 @@ void TrackPluginEditor::timerCallback() {
 void TrackPluginEditor::resized() {
     groupSelector_.setBounds(getWidth() - 122, 16, 104, 26);
     resetLoudnessButton_.setBounds(getWidth() - 88, 283, 62, 24);
+    resetTruePeakButton_.setBounds(getWidth() - 88, 357, 62, 24);
 }
 
 void TrackPluginEditor::paint(juce::Graphics& g) {
@@ -249,6 +259,41 @@ void TrackPluginEditor::paint(juce::Graphics& g) {
                                              22.0f),
                       juce::String(lufsInfo.statusText),
                       juce::Colour(lufsInfo.accentHex));
+
+    // Max True Peak (BS.1770-4) Card
+    auto cardTp = juce::Rectangle<float>(bounds.getX(), 332.0f, bounds.getWidth(), 64.0f);
+    g.setColour(juce::Colour(ui::kBgPanel));
+    g.fillRoundedRectangle(cardTp, 8.0f);
+    g.setColour(juce::Colour(ui::kBorderSubtle));
+    g.drawRoundedRectangle(cardTp, 8.0f, 1.0f);
+
+    const ui::TruePeakDisplayInfo tpInfo = ui::formatTruePeakDisplay(snapshot_.truePeak);
+
+    g.setColour(juce::Colour(ui::kTextSecondary));
+    g.setFont(ui::makeFont(11.0f, true, false));
+    g.drawText("MAX TRUE PEAK (dBTP)",
+               static_cast<int>(cardTp.getX() + 12.0f),
+               static_cast<int>(cardTp.getY() + 8.0f),
+               210,
+               16,
+               juce::Justification::centredLeft);
+
+    g.setColour(juce::Colour(tpInfo.valueHex));
+    g.setFont(ui::makeFont(21.0f, true, true));
+    g.drawText(juce::String(tpInfo.valueText),
+               static_cast<int>(cardTp.getX() + 12.0f),
+               static_cast<int>(cardTp.getY() + 27.0f),
+               154,
+               28,
+               juce::Justification::centredLeft);
+
+    ui::drawStatusTag(g,
+                      juce::Rectangle<float>(cardTp.getX() + 174.0f,
+                                             cardTp.getY() + 26.0f,
+                                             164.0f,
+                                             22.0f),
+                      juce::String(tpInfo.statusText),
+                      juce::Colour(tpInfo.accentHex));
 
     // Footer socket path
     g.setColour(juce::Colour(ui::kTextMuted));

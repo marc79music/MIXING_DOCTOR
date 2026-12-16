@@ -61,6 +61,11 @@ TrackRuntime::TrackRuntime(std::unique_ptr<ITelemetryClientTransport> customTran
         ring_.activeDroppedSamples(),
         maxQueueOccupancyFrames_,
         audioFormatError_.load(std::memory_order_relaxed));
+    cachedSnapshot_.truePeak = truePeakHost_.buildSnapshot(
+        ring_.droppedSamples(),
+        ring_.activeDroppedSamples(),
+        maxQueueOccupancyFrames_,
+        audioFormatError_.load(std::memory_order_relaxed));
 }
 
 TrackRuntime::~TrackRuntime() {
@@ -244,6 +249,7 @@ void TrackRuntime::prepare(double sampleRate, std::size_t numChannels, std::size
                               std::max<std::size_t>(maxBlockSize * 8u, 16384u));
 
     LoudnessTelemetrySnapshot lufsSnap{};
+    TruePeakTelemetrySnapshot tpSnap{};
     {
         std::lock_guard<std::mutex> dspLock(dspMutex_);
         sampleRate_ = safeRate;
@@ -262,7 +268,14 @@ void TrackRuntime::prepare(double sampleRate, std::size_t numChannels, std::size
         analyzer_.prepare(safeRate, safeCh, 2048);
         loudnessHost_.configure(
             sampleRate, numChannels, ring_.droppedSamples(), ring_.activeDroppedSamples());
+        truePeakHost_.configure(
+            sampleRate, numChannels, ring_.droppedSamples(), ring_.activeDroppedSamples());
         lufsSnap = loudnessHost_.buildSnapshot(
+            ring_.droppedSamples(),
+            ring_.activeDroppedSamples(),
+            maxQueueOccupancyFrames_,
+            false);
+        tpSnap = truePeakHost_.buildSnapshot(
             ring_.droppedSamples(),
             ring_.activeDroppedSamples(),
             maxQueueOccupancyFrames_,
@@ -276,6 +289,7 @@ void TrackRuntime::prepare(double sampleRate, std::size_t numChannels, std::size
         cachedSnapshot_.numChannels =
             static_cast<uint16_t>(std::min<std::size_t>(numChannels, 65535u));
         cachedSnapshot_.loudness = lufsSnap;
+        cachedSnapshot_.truePeak = tpSnap;
     }
 
     audioState_.store(AudioLifecycleState::Prepared, std::memory_order_release);
@@ -307,6 +321,7 @@ void TrackRuntime::releaseLocked() noexcept {
 
     AnalysisResult res{};
     LoudnessTelemetrySnapshot lufsSnap{};
+    TruePeakTelemetrySnapshot tpSnap{};
     std::size_t localChannels = 2;
     {
         std::lock_guard<std::mutex> dspLock(dspMutex_);
@@ -317,8 +332,14 @@ void TrackRuntime::releaseLocked() noexcept {
         ring_.reset();
         analyzer_.reset();
         loudnessHost_.resetForRelease(ring_.droppedSamples(), ring_.activeDroppedSamples());
+        truePeakHost_.resetForRelease(ring_.droppedSamples(), ring_.activeDroppedSamples());
         analyzer_.computeResult(res);
         lufsSnap = loudnessHost_.buildSnapshot(
+            ring_.droppedSamples(),
+            ring_.activeDroppedSamples(),
+            maxQueueOccupancyFrames_,
+            false);
+        tpSnap = truePeakHost_.buildSnapshot(
             ring_.droppedSamples(),
             ring_.activeDroppedSamples(),
             maxQueueOccupancyFrames_,
@@ -336,6 +357,7 @@ void TrackRuntime::releaseLocked() noexcept {
         cachedSnapshot_.isSilent = res.isSilent;
         cachedSnapshot_.isPlaying = false;
         cachedSnapshot_.loudness = lufsSnap;
+        cachedSnapshot_.truePeak = tpSnap;
     }
 
     audioState_.store(AudioLifecycleState::Released, std::memory_order_release);
@@ -350,13 +372,14 @@ void TrackRuntime::setLoudnessMaxExactBlocks(std::size_t maxExactBlocks) {
 void TrackRuntime::resetLoudnessMeasurement() {
     AnalysisResult res{};
     LoudnessTelemetrySnapshot lufsSnap{};
+    TruePeakTelemetrySnapshot tpSnap{};
     PlayheadSnapshot ph{};
     std::size_t localChannels = 2;
     {
         std::lock_guard<std::mutex> dspLock(dspMutex_);
         localChannels = numChannels_;
         if (audioState_.load(std::memory_order_acquire) == AudioLifecycleState::Prepared) {
-            (void)drainRingLocked(false);
+            (void)drainRingLocked(false, true);
         }
         loudnessHost_.resetMeasurementSession(
             ring_.droppedSamples(), ring_.activeDroppedSamples());
@@ -365,14 +388,47 @@ void TrackRuntime::resetLoudnessMeasurement() {
         }
         analyzer_.computeResult(res);
         (void)ring_.tryReadLatestPlayhead(ph);
+        const uint64_t dropped = ring_.droppedSamples();
+        const uint64_t activeDropped = ring_.activeDroppedSamples();
+        const bool fmtErr = audioFormatError_.load(std::memory_order_relaxed);
         lufsSnap = loudnessHost_.buildSnapshot(
-            ring_.droppedSamples(),
-            ring_.activeDroppedSamples(),
-            maxQueueOccupancyFrames_,
-            audioFormatError_.load(std::memory_order_relaxed));
+            dropped, activeDropped, maxQueueOccupancyFrames_, fmtErr);
+        tpSnap = truePeakHost_.buildSnapshot(
+            dropped, activeDropped, maxQueueOccupancyFrames_, fmtErr);
     }
 
-    updateSnapshotFromResult(res, lufsSnap, ph, localChannels);
+    updateSnapshotFromResult(res, lufsSnap, tpSnap, ph, localChannels);
+}
+
+void TrackRuntime::resetTruePeakMeasurement() {
+    AnalysisResult res{};
+    LoudnessTelemetrySnapshot lufsSnap{};
+    TruePeakTelemetrySnapshot tpSnap{};
+    PlayheadSnapshot ph{};
+    std::size_t localChannels = 2;
+    {
+        std::lock_guard<std::mutex> dspLock(dspMutex_);
+        localChannels = numChannels_;
+        if (audioState_.load(std::memory_order_acquire) == AudioLifecycleState::Prepared) {
+            (void)drainRingLocked(true, false);
+        }
+        truePeakHost_.resetMeasurementSession(
+            ring_.droppedSamples(), ring_.activeDroppedSamples());
+        if (truePeakHost_.isFormatSupported()) {
+            audioFormatError_.store(false, std::memory_order_relaxed);
+        }
+        analyzer_.computeResult(res);
+        (void)ring_.tryReadLatestPlayhead(ph);
+        const uint64_t dropped = ring_.droppedSamples();
+        const uint64_t activeDropped = ring_.activeDroppedSamples();
+        const bool fmtErr = audioFormatError_.load(std::memory_order_relaxed);
+        lufsSnap = loudnessHost_.buildSnapshot(
+            dropped, activeDropped, maxQueueOccupancyFrames_, fmtErr);
+        tpSnap = truePeakHost_.buildSnapshot(
+            dropped, activeDropped, maxQueueOccupancyFrames_, fmtErr);
+    }
+
+    updateSnapshotFromResult(res, lufsSnap, tpSnap, ph, localChannels);
 }
 
 void TrackRuntime::setSessionGroup(uint16_t sessionGroupId) {
@@ -779,7 +835,7 @@ bool TrackRuntime::hasPendingControlWorkLocked() const noexcept {
            (dirtyMetaGeneration_ > sentMetaGeneration_);
 }
 
-std::size_t TrackRuntime::drainRingLocked(bool feedLoudness) const noexcept {
+std::size_t TrackRuntime::drainRingLocked(bool feedLoudness, bool feedTruePeak) const noexcept {
     float* drainPtrs[2] = {drainL_.data(), drainR_.data()};
     const std::size_t queuedNow = ring_.availableToRead();
     if (queuedNow > maxQueueOccupancyFrames_) {
@@ -801,6 +857,9 @@ std::size_t TrackRuntime::drainRingLocked(bool feedLoudness) const noexcept {
         if (feedLoudness) {
             loudnessHost_.processFramedAudioChunk(roPtrs, popped, desc, isStart, isEnd);
         }
+        if (feedTruePeak) {
+            truePeakHost_.processFramedAudioChunk(roPtrs, popped, desc, isStart, isEnd);
+        }
         drainedTotal += popped;
     }
     return drainedTotal;
@@ -812,6 +871,7 @@ void TrackRuntime::drainAudioForSnapshot() const {
     }
     AnalysisResult res{};
     LoudnessTelemetrySnapshot lufsSnap{};
+    TruePeakTelemetrySnapshot tpSnap{};
     PlayheadSnapshot ph{};
     std::size_t localChannels = 2;
     bool drainedValid = false;
@@ -820,19 +880,21 @@ void TrackRuntime::drainAudioForSnapshot() const {
         if (audioState_.load(std::memory_order_acquire) == AudioLifecycleState::Prepared &&
             !workerActive_.load(std::memory_order_acquire)) {
             localChannels = numChannels_;
-            (void)drainRingLocked(true);
+            (void)drainRingLocked(true, true);
             analyzer_.computeResult(res);
             (void)ring_.tryReadLatestPlayhead(ph);
+            const uint64_t dropped = ring_.droppedSamples();
+            const uint64_t activeDropped = ring_.activeDroppedSamples();
+            const bool fmtErr = audioFormatError_.load(std::memory_order_relaxed);
             lufsSnap = loudnessHost_.buildSnapshot(
-                ring_.droppedSamples(),
-                ring_.activeDroppedSamples(),
-                maxQueueOccupancyFrames_,
-                audioFormatError_.load(std::memory_order_relaxed));
+                dropped, activeDropped, maxQueueOccupancyFrames_, fmtErr);
+            tpSnap = truePeakHost_.buildSnapshot(
+                dropped, activeDropped, maxQueueOccupancyFrames_, fmtErr);
             drainedValid = true;
         }
     }
     if (drainedValid) {
-        updateSnapshotFromResult(res, lufsSnap, ph, localChannels);
+        updateSnapshotFromResult(res, lufsSnap, tpSnap, ph, localChannels);
     }
 }
 
@@ -910,6 +972,7 @@ void TrackRuntime::workerLoop() {
         double localSampleRate = 48000.0;
         AnalysisResult res{};
         LoudnessTelemetrySnapshot lufsSnap{};
+        TruePeakTelemetrySnapshot tpSnap{};
         PlayheadSnapshot ph{};
         uint64_t droppedSamplesSnapshot = 0;
         bool audioPreparedNow = false;
@@ -922,16 +985,17 @@ void TrackRuntime::workerLoop() {
                 audioPreparedNow = true;
                 localChannels = numChannels_;
                 localSampleRate = sampleRate_;
-                drainedTotal = drainRingLocked(true);
+                drainedTotal = drainRingLocked(true, true);
                 if (drainedTotal > 0 || featureIntervalElapsed) {
                     analyzer_.computeResult(res);
                     (void)ring_.tryReadLatestPlayhead(ph);
                     droppedSamplesSnapshot = ring_.droppedSamples();
+                    const uint64_t activeDropped = ring_.activeDroppedSamples();
+                    const bool fmtErr = audioFormatError_.load(std::memory_order_relaxed);
                     lufsSnap = loudnessHost_.buildSnapshot(
-                        droppedSamplesSnapshot,
-                        ring_.activeDroppedSamples(),
-                        maxQueueOccupancyFrames_,
-                        audioFormatError_.load(std::memory_order_relaxed));
+                        droppedSamplesSnapshot, activeDropped, maxQueueOccupancyFrames_, fmtErr);
+                    tpSnap = truePeakHost_.buildSnapshot(
+                        droppedSamplesSnapshot, activeDropped, maxQueueOccupancyFrames_, fmtErr);
                 }
             }
         }
@@ -941,7 +1005,7 @@ void TrackRuntime::workerLoop() {
         }
 
         if (drainedTotal > 0 || featureIntervalElapsed) {
-            updateSnapshotFromResult(res, lufsSnap, ph, localChannels);
+            updateSnapshotFromResult(res, lufsSnap, tpSnap, ph, localChannels);
         }
 
         if (featureIntervalElapsed) {
@@ -1250,6 +1314,7 @@ void TrackRuntime::handleServerPacket(const RawPacket& pkt) {
 
 void TrackRuntime::updateSnapshotFromResult(const AnalysisResult& res,
                                             const LoudnessTelemetrySnapshot& loudnessSnap,
+                                            const TruePeakTelemetrySnapshot& truePeakSnap,
                                             const PlayheadSnapshot& ph,
                                             std::size_t localChannels) const {
     std::lock_guard<std::mutex> lock(snapshotMutex_);
@@ -1262,6 +1327,7 @@ void TrackRuntime::updateSnapshotFromResult(const AnalysisResult& res,
     cachedSnapshot_.isSilent = res.isSilent;
     cachedSnapshot_.isPlaying = ph.isPlaying;
     cachedSnapshot_.loudness = loudnessSnap;
+    cachedSnapshot_.truePeak = truePeakSnap;
 }
 
 } // namespace md
