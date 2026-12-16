@@ -1,6 +1,6 @@
-# MIXING DOCTOR — Logic Pro 11 Testing Guide (Phase 0 Step 0.3.3)
+# MIXING DOCTOR — Logic Pro 11 Testing Guide (Phase 0.4.1 Step 2)
 
-> **Important:** Although Phase 0 Step 0.3.2 compiled and loaded in Logic Pro 11 previously, Phase 0 Step 0.3.3 has **NOT** yet been compiled or validated on Apple Silicon macOS with Logic Pro 11. Until these tests are executed on the updated build, Step 0.3.3 Logic compatibility remains **PENDING MACOS VALIDATION**.
+> **Important:** Phase 0.4.1 Step 2 (`IntegratedLoudness` BS.1770-4 LUFS-I integration into TRACK and MASTER) has been compiled and verified on Linux against all automated DSP, real-time safety, lifecycle, concurrency, and installer suites, but has **NOT** yet been compiled or validated natively on Apple Silicon macOS with JUCE 9.0.6, `auval`, or Logic Pro 11. Native macOS and Logic Pro validation remains **PENDING MACOS VALIDATION**.
 
 ## Pre-Flight: AU Validation
 Run in Terminal after `./scripts/install_step0_3.sh`:
@@ -62,3 +62,13 @@ Verify `./scripts/install_step0_3.sh` exits `0` (not `2`) and both return `AU VA
 ### Test 7: Bit-Transparent Null Test Inside Logic Pro 11
 1. Bounce a test region (drum loop / impulse / sine sweep) **with** TRACK + MASTER active, and bounce the exact same region **without** plugins (bypassed/removed).
 2. Load both bounced files on two tracks in Logic Pro, flip polarity (Gain plugin -> Phase Invert L & R) on one track, and verify the summed output meter stays at `-inf` (digital silence).
+
+### Test 8: Phase 0.4.1 Step 2 — Integrated Loudness (LUFS-I) Verification in Logic Pro 11
+1. **Calibration Check (Sine / Pink Noise):** Feed a stereo `-18.0 dBFS` 1 kHz sine tone through TRACK -> Stereo Out MASTER during playback. Wait `>= 1 s` and verify both TRACK and MASTER settle within `0.1 LU` of Logic's Level/Loudness Meter Integrated readout.
+2. **Play / Stop / Resume History:** Stop playback while playing music; verify Integrated Loudness remains stable on screen rather than drifting down with silence. Resume playback and verify accumulation continues cleanly.
+3. **Loop & Timeline Seek:** Enable Cycle mode over a loud chorus vs quiet verse, let Cycle loop wrap several times, and verify LUFS-I updates cleanly without click-induced spikes.
+4. **Bypass Handling:** Bypass TRACK or MASTER -> verify bypassed audio is excluded from LUFS-I integration while remaining bit-transparent. Un-bypass and verify measurement resumes cleanly.
+5. **Reset Control:** Click **Reset** in TRACK and MASTER editors -> verify display returns to `-- LUFS` / `MEASURING...` immediately (and only resets the clicked plugin instance).
+6. **MASTER Independence:** Insert MASTER on Stereo Out **without any TRACK plugin in the session** (and during `GROUP CONFLICT`) -> verify MASTER still measures Stereo Out LUFS-I accurately from its own audio bus.
+7. **Track Duplication:** Duplicate a track (`Cmd+D`) with TRACK inserted -> verify both tracks display distinct persistent UIDs and measure independent LUFS-I values.
+8. **State Persistence Scope:** Save and reopen the project -> verify session Group and UID restore cleanly, while Integrated Loudness begins fresh at `-- LUFS` (transient LUFS state is not serialized into `.logicx`).

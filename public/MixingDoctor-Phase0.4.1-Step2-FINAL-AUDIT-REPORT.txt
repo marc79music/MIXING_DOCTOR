@@ -1,0 +1,236 @@
+================================================================================
+MIXING DOCTOR — PHASE 0.4.1 — STEP 2 FINAL TECHNICAL AUDIT & VERIFICATION REPORT
+Production Integration of Validated BS.1770-4 LUFS-I Engine into TRACK & MASTER
+================================================================================
+
+Repository URL      : https://github.com/marc79music/MIXING_DOCTOR
+Target Branch       : main
+Baseline            : Phase 0.3.3 + Phase 0.4.1 Step 1 (IntegratedLoudness)
+Workspace State     : Container workspace without .git metadata directory
+Verification Host   : Linux x86_64 (GCC g++ 12.2.0, Bash, Python 3)
+Target Platform     : macOS Apple Silicon (M1 Pro), JUCE 9.0.6, C++20, Logic Pro 11, AUv2
+Deliverable Archive : public/MIXING-DOCTOR-PHASE0.4.1-STEP2-LUFS-INTEGRATION-FINAL.zip
+Archive SHA-256     : 683d4fc5415095bff4622f89cab07eff3977533a3305b110673d7460645bb001
+Archive File Count  : 143 source/build/doc/script/test files (632 KiB)
+
+--------------------------------------------------------------------------------
+1. EXECUTIVE SUMMARY & COMPLIANCE VERDICT
+--------------------------------------------------------------------------------
+Phase 0.4.1 Step 2 integrates the frozen Step 1 ITU-R BS.1770-4 Integrated
+Loudness (md::dsp::IntegratedLoudness) engine into both MIXING DOCTOR TRACK and
+MIXING DOCTOR MASTER plugins while preserving zero-latency bit-transparent audio
+pass-through, strict real-time safety, Phase 0.3.3 UDS IPC behavior, and
+strictly independent bus measurement on MASTER.
+
+VERDICT (LINUX AUTOMATED VERIFICATION): PASS (ALL 16 TEST BINARIES + 13 INSTALLER
+CASES + ASAN/UBSAN + TSAN + RELEASE -O2/-O3 -WERROR PASSED CLEANLY).
+
+VERDICT (NATIVE MACOS / LOGIC PRO 11): PENDING MACOS VALIDATION (CMake, JUCE
+9.0.6 SDK, AppleClang, auval, and Logic Pro 11 are not present in this Linux
+container; native AUv2 compilation and Logic Pro validation must be executed on
+Apple Silicon macOS using scripts/build_step0_3.sh, scripts/install_step0_3.sh,
+and LOGIC_PRO_TESTING_GUIDE.md).
+
+--------------------------------------------------------------------------------
+2. ARCHITECTURAL & REAL-TIME SAFETY DESIGN SUMMARY
+--------------------------------------------------------------------------------
+2.1 Preserved AU Component Identifiers & IPC Protocol
+- TRACK AUv2  : type='aufx', subtype='Mdtr', manufacturer='MxDr',
+                bundle='com.mixingdoctor.track', product="MIXING DOCTOR TRACK"
+- MASTER AUv2 : type='aufx', subtype='Mdms', manufacturer='MxDr',
+                bundle='com.mixingdoctor.master', product="MIXING DOCTOR MASTER"
+- Protocol V1 : MixingDoctor/core/include/md/Protocol.hpp completely unmodified
+                (16 / 120 / 104 / 112 / 48 / 32 byte static_assert layouts).
+- Step 1 DSP  : MixingDoctor/plugins/common/dsp/IntegratedLoudness.{hpp,cpp}
+                completely unmodified; zero duplicate LUFS algorithms exist.
+
+2.2 Audio Callback Real-Time Contract (Zero DSP on Audio Thread)
+- Both TrackRuntime and MasterRuntime keep tapAudioFloat() / tapAudioDouble()
+  strictly lock-free, allocation-free, mutex-free, blocking-free, and I/O-free.
+- SpscAudioRingBuffer was extended with a parallel power-of-2 16-byte
+  AudioBlockDescriptor ring (kMinDescriptorCapacity=1024..kMaxDescriptorCapacity=8192)
+  synchronized strictly via atomic writePos_ -> descWritePos_ release ordering.
+- tapAudioDouble() uses pre-checked atomic capacity (canAcceptFramedBlocks()) so
+  512-frame chunked double callbacks never partially write torn descriptors.
+- Any queue saturation atomically records droppedSamples_ and
+  activeDroppedSamples_, sets overflowOccurred_, and latches
+  producerOverflowDiscontinuity_ for the next admitted audio descriptor.
+- Note on SPSC transport precision: SpscAudioRingBuffer stores 32-bit float
+  samples (-144 dBFS precision floor) before feeding double-precision
+  IntegratedLoudness on the worker thread; Step 2 parity vs direct double
+  processing is verified within < 1e-4 LU (< 1e-6 LU for float32).
+
+2.3 Non-RT Worker Analysis, Discontinuity & Transport Eligibility
+- MixingDoctor/core/include/md/LoudnessTelemetry.hpp defines LoudnessAnalysisHost
+  (strictly serialized under dspMutex_ on worker threads or idle snapshots):
+  - Transport & Bypass Gating: blocks where !desc.isPlaying() or desc.isBypassed()
+    never enter IntegratedLoudness, preventing silence/bypass energy leakage.
+  - Strategy A Discontinuity Resets: triggers engine_.resetDiscontinuity() when
+    returning from pause/bypass, recovering from SPSC overflow, seeking backward /
+    wrapping a DAW loop (delta < -1e-4 s), or jumping forward cleanly
+    (delta > max(50 ms, 2.5 * blockDuration)).
+  - Non-Finite & Format Guards: TrackPluginProcessor::prepareToPlay() and
+    MasterPluginProcessor::prepareToPlay() forward raw non-negative channel counts
+    (no silent std::clamp(..., 1, 2) coercion) so unsupported layouts report
+    InvalidConfiguration ("UNSUPPORTED FORMAT").
+  - Idle Cache Optimization: queryCachedResult() caches getResult() keyed by
+    (stateEpoch_, eligibleSamplesFed_) so idle UI snapshots perform O(1) reads
+    while any newly arrived audio (even sub-hop non-finite samples) reflects
+    immediately.
+  - Reset Session: resetLoudnessMeasurement() drains pending ring frames cleanly,
+    resets the engine and session drop baselines without interrupting audio
+    pass-through or IPC state.
+
+2.4 Independent MASTER Measurement & State Persistence Scope
+- MasterRuntime::startLocked() starts the 20 ms local worker thread even if UDS
+  server bind fails (GroupConflict, PermissionError, SocketError).
+- MasterRuntime::stopLocked() explicitly checks workerRunning_ to guarantee safe
+  thread joining regardless of serverStarted_.
+- MASTER measures LUFS-I strictly from its own Stereo Out audio bus and never
+  reads or combines TRACK LUFS telemetry.
+- Plugin state serialization (getStateInformation / setStateInformation) continues
+  to store only sessionGroup (+ persistentTrackUid for TRACK); transient LUFS
+  history is never persisted into DAW presets or projects.
+
+2.5 Minimalist UI Additions
+- TrackPluginEditor and MasterPluginEditor display an Integrated Loudness
+  (BS.1770-4) card with monospace LUFS readout ("-- LUFS" / "-18.4 LUFS"),
+  clear status tag ("MEASURING...", "SILENCE", "ANALYSIS GAP",
+  "CAPACITY EXCEEDED", "UNSUPPORTED FORMAT", "NUMERICAL ERROR"), and a "Reset"
+  button invoking runtime().resetLoudnessMeasurement().
+
+--------------------------------------------------------------------------------
+3. COMPLETE FILE CHANGE INVENTORY
+--------------------------------------------------------------------------------
+Created:
+  - MixingDoctor/core/include/md/LoudnessTelemetry.hpp
+  - MixingDoctor/tests/test_step2_lufs_integration.cpp
+  - MixingDoctor/tests/bench_step2_lufs_integration.cpp
+  - MixingDoctor/docs/PHASE0_4_1_STEP2_INTEGRATION.md
+  - public/MixingDoctor-Phase0.4.1-Step2-FINAL-AUDIT-REPORT.txt
+  - public/MIXING-DOCTOR-PHASE0.4.1-STEP2-LUFS-INTEGRATION-FINAL.zip
+
+Modified:
+  - MixingDoctor/CMakeLists.txt (MixingDoctorDsp defined and linked PUBLIC to MixingDoctorCore)
+  - MixingDoctor/core/include/md/SpscAudioRingBuffer.hpp
+  - MixingDoctor/core/include/md/TrackRuntime.hpp
+  - MixingDoctor/core/src/TrackRuntime.cpp
+  - MixingDoctor/core/include/md/MasterRuntime.hpp
+  - MixingDoctor/core/src/MasterRuntime.cpp
+  - MixingDoctor/plugins/track/TrackPluginProcessor.cpp
+  - MixingDoctor/plugins/track/TrackPluginEditor.{hpp,cpp}
+  - MixingDoctor/plugins/master/MasterPluginProcessor.cpp
+  - MixingDoctor/plugins/master/MasterPluginEditor.{hpp,cpp}
+  - MixingDoctor/plugins/common/MixingDoctorUi.hpp
+  - MixingDoctor/tests/CMakeLists.txt
+  - MixingDoctor/scripts/package_zip.sh
+  - MixingDoctor/BUILD_INSTRUCTIONS.md
+  - MixingDoctor/LOGIC_PRO_TESTING_GUIDE.md
+
+Unmodified Frozen Step 1 / Protocol Files:
+  - MixingDoctor/plugins/common/dsp/IntegratedLoudness.hpp
+  - MixingDoctor/plugins/common/dsp/IntegratedLoudness.cpp
+  - MixingDoctor/core/include/md/Protocol.hpp
+
+--------------------------------------------------------------------------------
+4. VERIFICATION MATRIX & EXECUTED TEST RESULTS (LINUX x86_64)
+--------------------------------------------------------------------------------
+4.1 Release -O2 (-std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Werror):
+  1.  test_protocol_layout         : PASS
+  2.  test_uuid                    : PASS
+  3.  test_spsc_ring_buffer        : PASS
+  4.  test_basic_analyzer          : PASS
+  5.  test_session_registry        : PASS
+  6.  test_uds_transport           : PASS
+  7.  test_audio_integrity         : PASS (600 TRACK + 600 MASTER combos, 0 allocs)
+  8.  test_plugin_runtime          : PASS
+  9.  test_runtime_lifecycle       : PASS
+  10. test_registration_race       : PASS
+  11. test_plugin_state_lifecycle  : PASS
+  12. test_playhead_snapshot       : PASS
+  13. test_uds_lifecycle           : PASS
+  14. test_ipc_multiprocess        : PASS (64 TRACK processes, 1295 frames, 0 drops)
+  15. test_integrated_loudness     : PASS (all 16 suites, 53 exact checks, max delta 3.268e-13 LU)
+  16. test_step2_lufs_integration  : PASS (Suites A-F: wiring/statuses, Step 1 parity
+                                     mono/stereo float/double, 0 allocs, 16-track isolation,
+                                     MASTER 0/N-track & IPC-failure independence, queue
+                                     saturation/gap/reset recovery, pause/seek/loop/rate/
+                                     mismatch/concurrency)
+
+4.2 Release -O3 (-std=c++20 -O3 -Wall -Wextra -Wpedantic -Wconversion -Werror):
+  - test_step2_lufs_integration    : PASS
+  - bench_step2_lufs_integration   : Executed cleanly (see Section 5)
+
+4.3 AddressSanitizer + UndefinedBehaviorSanitizer (-O1 -g -fsanitize=address,undefined):
+  - test_audio_integrity         : PASS (0 errors/leaks)
+  - test_spsc_ring_buffer        : PASS (0 errors/leaks)
+  - test_runtime_lifecycle       : PASS (0 errors/leaks)
+  - test_plugin_state_lifecycle  : PASS (0 errors/leaks)
+  - test_uds_lifecycle           : PASS (0 errors/leaks)
+  - test_step2_lufs_integration  : PASS (0 errors/leaks)
+  - test_integrated_loudness     : PASS (0 errors/leaks)
+
+4.4 ThreadSanitizer (-O1 -g -fsanitize=thread):
+  - test_audio_integrity         : PASS (0 data races)
+  - test_spsc_ring_buffer        : PASS (0 data races)
+  - test_runtime_lifecycle       : PASS (0 data races)
+  - test_plugin_state_lifecycle  : PASS (0 data races)
+  - test_uds_lifecycle           : PASS (0 data races)
+  - test_step2_lufs_integration  : PASS (0 data races)
+
+4.5 JUCE Plugin Syntax Verification (Mock JUCE Headers, -std=c++20 -fsyntax-only -Wall -Wextra -Wconversion -Werror):
+  - TrackPluginProcessor.cpp       : PASS (0 warnings/errors)
+  - TrackPluginEditor.cpp          : PASS (0 warnings/errors)
+  - MasterPluginProcessor.cpp      : PASS (0 warnings/errors)
+  - MasterPluginEditor.cpp         : PASS (0 warnings/errors)
+  - MixingDoctorUi.hpp             : PASS (0 warnings/errors)
+
+4.6 Shell Script & Mocked Installer Verification:
+  - bash -n scripts/*.sh           : PASS (all 6 scripts valid)
+  - bash tests/test_install_step0_3.sh : PASS (passed=13 failed=0; rollback, SIGINT/SIGTERM,
+                                     SHA-256 manifest checks, missing auval exit code 2)
+
+--------------------------------------------------------------------------------
+5. BENCHMARK RESULTS (LINUX x86_64 CONTAINER, NOT APPLE SILICON)
+--------------------------------------------------------------------------------
+5.1 Release -O2 (bench_step2_lufs_integration):
+  Audio Callback Overhead:
+    SR=48000 blk= 64 (budget 1333.33 us): baseline 5.05 ns | float 88.51 ns (0.01% blk) | double 253.61 ns
+    SR=48000 blk=512 (budget 10666.67 us): baseline 5.12 ns | float 166.73 ns (0.00% blk) | double 1158.42 ns
+    SR=96000 blk=128 (budget 1333.33 us): baseline 5.00 ns | float 94.68 ns (0.01% blk) | double 364.39 ns
+    SR=96000 blk=512 (budget 5333.33 us): baseline 5.21 ns | float 192.17 ns (0.00% blk) | double 998.67 ns
+  Worker Drain + BS.1770-4 K-Weighting + Analyzer + Snapshot:
+    SR=48000: workerCpu = 0.63% (158.57x RT) | peakQueue = 8192 frames | drops = 0
+    SR=96000: workerCpu = 1.26% ( 79.40x RT) | peakQueue = 8192 frames | drops = 0
+  Multi-Instance Scaling (48 kHz, 512 frames):
+     1 TRACK + 1 MASTER: 1s-audio tap = 0.03 ms (0.00% 1-core) | deltaRSS =   4.73 MiB | peakRSS =  12.26 MiB
+    16 TRACK + 1 MASTER: 1s-audio tap = 0.50 ms (0.05% 1-core) | deltaRSS =  82.57 MiB | peakRSS =  91.59 MiB
+    32 TRACK + 1 MASTER: 1s-audio tap = 1.17 ms (0.12% 1-core) | deltaRSS = 152.37 MiB | peakRSS = 177.50 MiB
+    64 TRACK + 1 MASTER: 1s-audio tap = 2.62 ms (0.26% 1-core) | deltaRSS = 303.57 MiB | peakRSS = 344.42 MiB
+
+5.2 Release -O3 (bench_step2_lufs_integration):
+  Audio Callback Overhead:
+    SR=48000 blk= 64: float 70.15 ns (0.01% blk) | double 223.16 ns
+    SR=48000 blk=512: float 205.27 ns (0.00% blk) | double 651.84 ns
+    SR=96000 blk=128: float 93.44 ns (0.01% blk) | double 290.59 ns
+    SR=96000 blk=512: float 205.11 ns (0.00% blk) | double 662.63 ns
+  Multi-Instance Scaling (48 kHz, 512 frames):
+    64 TRACK + 1 MASTER: 1s-audio tap = 2.40 ms (0.24% 1-core) | deltaRSS = 309.17 MiB | peakRSS = 349.96 MiB
+
+--------------------------------------------------------------------------------
+6. ITEMS NOT EXECUTED ON THIS HOST (NATIVE MACOS VALIDATION REQUIRED)
+--------------------------------------------------------------------------------
+The following checks require an Apple Silicon macOS environment with Xcode,
+CMake >= 3.22, JUCE 9.0.6, auval, and Logic Pro 11:
+  1. CMake configure + Release AUv2 bundle build (`./scripts/build_step0_3.sh`).
+  2. Real macOS installation (`./scripts/install_step0_3.sh`) and `auval` checks:
+       auval -v aufx Mdtr MxDr
+       auval -v aufx Mdms MxDr
+  3. Live Logic Pro 11 validation across Track/Master routing, Cycle/Seek,
+     Bypass, Reset, Project Save/Reopen, and Multi-Track Duplication per
+     MixingDoctor/LOGIC_PRO_TESTING_GUIDE.md (Tests 1-8).
+  4. Native Apple M1 Pro CPU/RSS profiling.
+
+================================================================================
+END OF REPORT
+================================================================================

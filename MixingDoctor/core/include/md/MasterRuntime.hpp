@@ -2,6 +2,7 @@
 
 #include "md/BasicAnalyzer.hpp"
 #include "md/ITelemetryTransport.hpp"
+#include "md/LoudnessTelemetry.hpp"
 #include "md/RuntimeLifecycle.hpp"
 #include "md/SessionRegistry.hpp"
 #include "md/SpscAudioRingBuffer.hpp"
@@ -32,14 +33,21 @@ struct MasterUiSnapshot {
     std::array<float, 2> masterBusRmsDb{-120.0f, -120.0f};
     std::array<float, 2> masterBusPeakDb{-120.0f, -120.0f};
     bool masterBusSilent = true;
+    bool masterBusBypassed = false;
+    bool masterBusPlaying = false;
+    uint32_t sampleRate = 48000;
+    uint16_t numChannels = 2;
+    uint64_t droppedAudioSamples = 0;
+    LoudnessTelemetrySnapshot loudness{};
     SessionSnapshot session{};
 };
 
 /**
  * Non-JUCE runtime engine for MIXING DOCTOR MASTER.
  *
- * Hosts UdsServer + SessionRegistry and optionally meters the Stereo Out bus
- * without ever modifying or delaying the audio signal.
+ * Hosts UdsServer + SessionRegistry and independently meters & measures BS.1770-4
+ * Integrated Loudness (LUFS-I) on the Stereo Out bus without ever modifying,
+ * delaying, or combining TRACK LUFS values.
  *
  * Threading & lock-ordering contract mirrors TrackRuntime:
  *  - tapAudioFloat() / tapAudioDouble() are strictly lock-free atomic on the
@@ -69,6 +77,9 @@ public:
 
     void prepare(double sampleRate, std::size_t numChannels, std::size_t maxBlockSize);
     void release() noexcept;
+
+    void setLoudnessMaxExactBlocks(std::size_t maxExactBlocks);
+    void resetLoudnessMeasurement();
 
     // Real-time audio thread entry points (lock-free atomic, zero heap allocations, read-only on audio pointers)
     void tapAudioFloat(const float* const* channelPtrs,
@@ -108,7 +119,8 @@ private:
     void stopWorker() noexcept;
     [[nodiscard]] bool isOnWorkerThread() const noexcept;
     void workerLoop();
-    void refreshSnapshot();
+    [[nodiscard]] std::size_t drainRingLocked(bool feedLoudness = true) const noexcept;
+    void refreshSnapshot() const;
 
     const uint32_t serverPid_;
     std::atomic<uint16_t> sessionGroupId_{1};
@@ -120,23 +132,34 @@ private:
     std::atomic<IpcLifecycleState> ipcState_{IpcLifecycleState::Stopped};
     std::atomic<AudioLifecycleState> audioState_{AudioLifecycleState::Released};
     std::atomic<uint64_t> audioGate_{0};
+    std::atomic<bool> isBypassed_{false};
     std::atomic<bool> serverStarted_{false};
     std::atomic<TransportBindStatus> bindStatus_{TransportBindStatus::Ok};
     std::atomic<uint64_t> totalPacketsReceived_{0};
     std::atomic<uint64_t> totalFeatureFramesReceived_{0};
 
+    // Audio-thread immutable configuration between prepare() gate quiesce points.
+    double safeSampleRateRt_ = 48000.0;
+    std::size_t rawChannelCountRt_ = 0;
+    bool loudnessFormatSupportedRt_ = false;
+    bool audioPrevWasLufsEligible_ = false;
+    std::atomic<bool> audioFormatError_{false};
+
     mutable std::mutex lifecycleMutex_;
     mutable std::mutex dspMutex_;
     double sampleRate_ = 48000.0;
     std::size_t numChannels_ = 2;
-    SpscAudioRingBuffer ring_;
-    BasicAnalyzer analyzer_;
-    std::vector<float> drainL_;
-    std::vector<float> drainR_;
+    mutable SpscAudioRingBuffer ring_;
+    mutable BasicAnalyzer analyzer_;
+    mutable LoudnessAnalysisHost loudnessHost_;
+    mutable std::size_t maxQueueOccupancyFrames_ = 0;
+    mutable std::vector<float> drainL_;
+    mutable std::vector<float> drainR_;
 
     mutable std::mutex workerCvMutex_;
     std::condition_variable workerCv_;
     bool workerStop_ = false;
+    std::atomic<bool> workerActive_{false};
     bool workerRunning_ = false;
     std::thread::id workerId_{};
     std::atomic<bool> workerJoined_{true};
@@ -144,7 +167,7 @@ private:
     std::thread worker_;
 
     mutable std::mutex snapshotMutex_;
-    MasterUiSnapshot cachedSnapshot_{};
+    mutable MasterUiSnapshot cachedSnapshot_{};
 };
 
 } // namespace md

@@ -1,4 +1,4 @@
-# MIXING DOCTOR — Build Instructions (Phase 0 Step 0.3.3)
+# MIXING DOCTOR — Build Instructions (Phase 0.4.1 Step 2: LUFS-I Integration)
 
 ## 1. Prerequisites (macOS Apple Silicon)
 - macOS 13.0 or later on Apple Silicon (`arm64`)
@@ -44,23 +44,25 @@ The transactional installer:
 ./scripts/uninstall_step0_3.sh
 ```
 
-## 5. Core-Only Build & Installer Tests (Linux / Non-AU Hosts)
-When building on Linux (`cmake` present or direct `g++`/`clang++`), AUv2 bundles are skipped automatically while `MixingDoctorCore` and all 14 unit/integration test binaries (including `test_playhead_snapshot`, `test_uds_lifecycle`, `test_audio_integrity`, `test_plugin_runtime`, `test_runtime_lifecycle`, `test_registration_race`, `test_plugin_state_lifecycle`, and `test_ipc_multiprocess`) compile and run:
+## 5. Core-Only Build, LUFS-I Integration Tests & Installer Tests (Linux / Non-AU Hosts)
+When building on Linux (`cmake` present or direct `g++`/`clang++`), AUv2 bundles are skipped automatically while `MixingDoctorDsp`, `MixingDoctorCore`, all 14 Phase 0.3.3 unit/integration tests, `test_integrated_loudness`, and `test_step2_lufs_integration` compile and run:
 ```bash
 ./scripts/build_step0_3.sh
 ```
-Or via direct `g++` (example `-O2`; repeat with `-O3`, `-O1 -g -fsanitize=undefined`, and `-O1 -g -fsanitize=thread`):
+Or via direct `g++` (example `-O2`; repeat with `-O3`, `-O1 -g -fsanitize=address,undefined`, and `-O1 -g -fsanitize=thread`):
 ```bash
 mkdir -p build_manual
-SRCS="core/src/Uuid.cpp core/src/BasicAnalyzer.cpp core/src/UdsTransport.cpp core/src/SessionRegistry.cpp core/src/TrackRuntime.cpp core/src/MasterRuntime.cpp"
-FLAGS="-std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Werror -Icore/include -pthread"
-for t in test_protocol_layout test_uuid test_spsc_ring_buffer test_basic_analyzer test_session_registry test_uds_transport test_audio_integrity test_plugin_runtime test_runtime_lifecycle test_registration_race test_plugin_state_lifecycle test_playhead_snapshot test_uds_lifecycle sim_track_client; do
+SRCS="plugins/common/dsp/IntegratedLoudness.cpp core/src/Uuid.cpp core/src/BasicAnalyzer.cpp core/src/UdsTransport.cpp core/src/SessionRegistry.cpp core/src/TrackRuntime.cpp core/src/MasterRuntime.cpp"
+FLAGS="-std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Werror -Icore/include -Iplugins/common -pthread"
+for t in test_protocol_layout test_uuid test_spsc_ring_buffer test_basic_analyzer test_session_registry test_uds_transport test_audio_integrity test_plugin_runtime test_runtime_lifecycle test_registration_race test_plugin_state_lifecycle test_playhead_snapshot test_uds_lifecycle test_step2_lufs_integration sim_track_client bench_step2_lufs_integration; do
   g++ $FLAGS $SRCS tests/${t}.cpp -o build_manual/${t}
 done
 g++ $FLAGS -DMD_SIM_CLIENT_PATH=\"$(pwd)/build_manual/sim_track_client\" $SRCS tests/test_ipc_multiprocess.cpp -o build_manual/test_ipc_multiprocess
-for t in test_protocol_layout test_uuid test_spsc_ring_buffer test_basic_analyzer test_session_registry test_uds_transport test_audio_integrity test_plugin_runtime test_runtime_lifecycle test_registration_race test_plugin_state_lifecycle test_playhead_snapshot test_uds_lifecycle test_ipc_multiprocess; do
+g++ $FLAGS plugins/common/dsp/IntegratedLoudness.cpp tests/test_integrated_loudness.cpp -o build_manual/test_integrated_loudness
+for t in test_protocol_layout test_uuid test_spsc_ring_buffer test_basic_analyzer test_session_registry test_uds_transport test_audio_integrity test_plugin_runtime test_runtime_lifecycle test_registration_race test_plugin_state_lifecycle test_playhead_snapshot test_uds_lifecycle test_ipc_multiprocess test_integrated_loudness test_step2_lufs_integration; do
   ./build_manual/${t}
 done
+./build_manual/bench_step2_lufs_integration
 ```
 
 Run the mocked transactional installer validation suite (13 cases covering rollback, signals, SHA-256 backup/restore integrity, and missing `auval` exit code `2`):

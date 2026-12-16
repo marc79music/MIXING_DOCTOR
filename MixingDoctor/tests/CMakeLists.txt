@@ -56,3 +56,13 @@ if(MSVC)
 else()
     target_compile_options(bench_integrated_loudness PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Werror)
 endif()
+
+md_add_test(test_step2_lufs_integration test_step2_lufs_integration.cpp)
+
+add_executable(bench_step2_lufs_integration bench_step2_lufs_integration.cpp)
+target_link_libraries(bench_step2_lufs_integration PRIVATE MixingDoctorCore)
+if(MSVC)
+    target_compile_options(bench_step2_lufs_integration PRIVATE /W4 /WX)
+else()
+    target_compile_options(bench_step2_lufs_integration PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Werror)
+endif()

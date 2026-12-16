@@ -53,7 +53,7 @@ bool TrackPluginProcessor::isBusesLayoutSupported(const BusesLayout& layouts) co
 
 void TrackPluginProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     setLatencySamples(0);
-    const std::size_t ch = static_cast<std::size_t>(std::clamp(getTotalNumInputChannels(), 1, 2));
+    const std::size_t ch = static_cast<std::size_t>(std::max(0, getTotalNumInputChannels()));
     const std::size_t blk = static_cast<std::size_t>(std::max(samplesPerBlock, 64));
     runtime_.prepare(sampleRate, ch, blk);
 }

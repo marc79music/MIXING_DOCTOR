@@ -1,5 +1,7 @@
 #pragma once
 
+#include "md/LoudnessTelemetry.hpp"
+
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include <algorithm>
@@ -22,6 +24,12 @@ inline constexpr uint32_t kAccentAmber = 0xFFE3A03Bu;
 inline constexpr uint32_t kAccentRed = 0xFFE15B5Bu;
 inline constexpr uint32_t kAccentBlue = 0xFF548FF5u;
 
+struct LoudnessDisplayInfo {
+    std::string valueText;
+    std::string statusText;
+    uint32_t accentHex = kTextMuted;
+};
+
 inline juce::Font makeFont(float height, bool bold = false, bool mono = false) {
     auto opts = juce::FontOptions(height);
     if (mono) {
@@ -40,6 +48,51 @@ inline std::string formatDb(float db) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(1) << db << " dB";
     return oss.str();
+}
+
+inline std::string formatLufs(double lufs) {
+    if (!std::isfinite(lufs)) {
+        return "-- LUFS";
+    }
+    double rounded = std::round(lufs * 10.0) / 10.0;
+    if (std::abs(rounded) < 0.05) {
+        rounded = 0.0;
+    }
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(1) << rounded << " LUFS";
+    return oss.str();
+}
+
+inline LoudnessDisplayInfo formatLoudnessDisplay(const md::LoudnessTelemetrySnapshot& snap) {
+    if (!snap.formatSupported ||
+        snap.status == dsp::MeasurementStatus::InvalidConfiguration) {
+        return {"-- LUFS", "UNSUPPORTED FORMAT", kAccentRed};
+    }
+    if (snap.status == dsp::MeasurementStatus::NumericalError) {
+        return {"-- LUFS", "NUMERICAL ERROR", kAccentRed};
+    }
+    if (snap.capacityExceeded ||
+        snap.status == dsp::MeasurementStatus::CapacityExceeded) {
+        return {formatLufs(snap.integratedLufs), "CAPACITY EXCEEDED", kAccentRed};
+    }
+    if (snap.analysisGapDetected) {
+        return {formatLufs(snap.integratedLufs), "ANALYSIS GAP", kAccentAmber};
+    }
+    switch (snap.status) {
+        case dsp::MeasurementStatus::SilenceOrBelowGate:
+            return {"-- LUFS", "SILENCE", kTextMuted};
+        case dsp::MeasurementStatus::NoMeasurementYet:
+            return {"-- LUFS", "MEASURING...", kAccentBlue};
+        case dsp::MeasurementStatus::Valid:
+            return {formatLufs(snap.integratedLufs), "MEASURING...", kAccentGreen};
+        case dsp::MeasurementStatus::CapacityExceeded:
+            return {formatLufs(snap.integratedLufs), "CAPACITY EXCEEDED", kAccentRed};
+        case dsp::MeasurementStatus::NumericalError:
+            return {"-- LUFS", "NUMERICAL ERROR", kAccentRed};
+        case dsp::MeasurementStatus::InvalidConfiguration:
+        default:
+            return {"-- LUFS", "UNSUPPORTED FORMAT", kAccentRed};
+    }
 }
 
 inline float normalizedMeter(float db) noexcept {

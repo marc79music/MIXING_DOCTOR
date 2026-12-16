@@ -2,6 +2,7 @@
 
 #include "md/BasicAnalyzer.hpp"
 #include "md/ITelemetryTransport.hpp"
+#include "md/LoudnessTelemetry.hpp"
 #include "md/Protocol.hpp"
 #include "md/RuntimeLifecycle.hpp"
 #include "md/SpscAudioRingBuffer.hpp"
@@ -46,6 +47,7 @@ struct TrackUiSnapshot {
     uint64_t txFeatureFrames = 0;
     uint64_t droppedTxPackets = 0;
     uint64_t uidReassignedCount = 0;
+    LoudnessTelemetrySnapshot loudness{};
 };
 
 /**
@@ -82,6 +84,9 @@ public:
 
     void prepare(double sampleRate, std::size_t numChannels, std::size_t maxBlockSize);
     void release() noexcept;
+
+    void setLoudnessMaxExactBlocks(std::size_t maxExactBlocks);
+    void resetLoudnessMeasurement();
 
     void setSessionGroup(uint16_t sessionGroupId);
     void setTrackMetadata(const std::string& name,
@@ -138,6 +143,8 @@ private:
     void stopWorker() noexcept;
     [[nodiscard]] bool isOnWorkerThread() const noexcept;
     void workerLoop();
+    [[nodiscard]] std::size_t drainRingLocked(bool feedLoudness = true) const noexcept;
+    void drainAudioForSnapshot() const;
     [[nodiscard]] bool hasPendingControlWorkLocked() const noexcept;
     [[nodiscard]] bool sendRegistration();
     [[nodiscard]] bool sendMetadataUpdate();
@@ -148,7 +155,10 @@ private:
                                         double localSampleRate);
     void sendHeartbeat(uint64_t nowNs);
     void handleServerPacket(const RawPacket& pkt);
-    void updateSnapshotFromResult(const AnalysisResult& res, const PlayheadSnapshot& ph);
+    void updateSnapshotFromResult(const AnalysisResult& res,
+                                  const LoudnessTelemetrySnapshot& loudnessSnap,
+                                  const PlayheadSnapshot& ph,
+                                  std::size_t localChannels) const;
 
     const Uuid runtimeInstanceId_;
     const uint32_t hostPid_;
@@ -188,18 +198,28 @@ private:
     std::atomic<uint64_t> txFeatureFrames_{0};
     std::atomic<uint64_t> uidReassignedCount_{0};
 
+    // Audio-thread immutable configuration between prepare() gate quiesce points.
+    double safeSampleRateRt_ = 48000.0;
+    std::size_t rawChannelCountRt_ = 0;
+    bool loudnessFormatSupportedRt_ = false;
+    bool audioPrevWasLufsEligible_ = false;
+    std::atomic<bool> audioFormatError_{false};
+
     double sampleRate_ = 48000.0;
     std::size_t numChannels_ = 2;
-    SpscAudioRingBuffer ring_;
-    BasicAnalyzer analyzer_;
-    std::vector<float> drainL_;
-    std::vector<float> drainR_;
+    mutable SpscAudioRingBuffer ring_;
+    mutable BasicAnalyzer analyzer_;
+    mutable LoudnessAnalysisHost loudnessHost_;
+    mutable std::size_t maxQueueOccupancyFrames_ = 0;
+    mutable std::vector<float> drainL_;
+    mutable std::vector<float> drainR_;
 
     std::unique_ptr<ITelemetryClientTransport> client_;
 
     mutable std::mutex workerLifecycleMutex_;
     std::condition_variable workerCv_;
     std::atomic<bool> workerStop_{false};
+    std::atomic<bool> workerActive_{false};
     bool workerRunning_ = false;
     std::thread::id workerId_{};
     std::atomic<bool> workerJoined_{true};
@@ -207,7 +227,7 @@ private:
     std::thread worker_;
 
     mutable std::mutex snapshotMutex_;
-    TrackUiSnapshot cachedSnapshot_{};
+    mutable TrackUiSnapshot cachedSnapshot_{};
 };
 
 } // namespace md

@@ -9,8 +9,8 @@ MasterPluginEditor::MasterPluginEditor(MasterPluginProcessor& processor)
     : AudioProcessorEditor(&processor),
       processor_(processor) {
     setResizable(true, true);
-    setResizeLimits(620, 360, 1120, 840);
-    setSize(720, 470);
+    setResizeLimits(620, 410, 1120, 880);
+    setSize(720, 515);
 
     groupSelector_.addItem("Group 1", 1);
     groupSelector_.addItem("Group 2", 2);
@@ -30,6 +30,15 @@ MasterPluginEditor::MasterPluginEditor(MasterPluginProcessor& processor)
         }
     };
     addAndMakeVisible(groupSelector_);
+
+    resetLoudnessButton_.setColour(juce::TextButton::buttonColourId, juce::Colour(ui::kBgInset));
+    resetLoudnessButton_.setColour(juce::TextButton::textColourOffId, juce::Colour(ui::kTextPrimary));
+    resetLoudnessButton_.onClick = [this] {
+        processor_.runtime().resetLoudnessMeasurement();
+        snapshot_ = processor_.runtime().snapshot();
+        repaint();
+    };
+    addAndMakeVisible(resetLoudnessButton_);
 
     trackList_.setModel(this);
     trackList_.setRowHeight(48);
@@ -64,7 +73,8 @@ void MasterPluginEditor::timerCallback() {
 
 void MasterPluginEditor::resized() {
     groupSelector_.setBounds(getWidth() - 122, 16, 104, 26);
-    trackList_.setBounds(14, 152, getWidth() - 28, std::max(120, getHeight() - 186));
+    resetLoudnessButton_.setBounds(getWidth() - 88, 166, 62, 24);
+    trackList_.setBounds(14, 214, getWidth() - 28, std::max(120, getHeight() - 248));
 }
 
 int MasterPluginEditor::getNumRows() {
@@ -176,10 +186,10 @@ void MasterPluginEditor::paint(juce::Graphics& g) {
 
     g.setColour(juce::Colour(ui::kTextSecondary));
     g.setFont(ui::makeFont(11.0f, false, false));
-    g.drawText("Phase 0 Session Monitor  ·  Zero-Latency Transparent Pass-Through",
+    g.drawText("Session Monitor  ·  Zero-Latency Transparent Pass-Through  ·  ITU-R BS.1770-4",
                18,
                36,
-               400,
+               460,
                16,
                juce::Justification::centredLeft);
 
@@ -269,6 +279,41 @@ void MasterPluginEditor::paint(juce::Graphics& g) {
                16,
                juce::Justification::centredLeft,
                true);
+
+    // Master Bus Integrated Loudness (BS.1770-4) Card
+    auto lufsCard = juce::Rectangle<float>(bounds.getX(), 150.0f, bounds.getWidth(), 54.0f);
+    g.setColour(juce::Colour(ui::kBgPanel));
+    g.fillRoundedRectangle(lufsCard, 8.0f);
+    g.setColour(juce::Colour(ui::kBorderSubtle));
+    g.drawRoundedRectangle(lufsCard, 8.0f, 1.0f);
+
+    const ui::LoudnessDisplayInfo lufsInfo = ui::formatLoudnessDisplay(snapshot_.loudness);
+
+    g.setColour(juce::Colour(ui::kTextSecondary));
+    g.setFont(ui::makeFont(11.0f, true, false));
+    g.drawText("MASTER BUS INTEGRATED LOUDNESS (LUFS-I)",
+               static_cast<int>(lufsCard.getX() + 12.0f),
+               static_cast<int>(lufsCard.getY() + 7.0f),
+               300,
+               14,
+               juce::Justification::centredLeft);
+
+    g.setColour(juce::Colour(ui::kTextPrimary));
+    g.setFont(ui::makeFont(20.0f, true, true));
+    g.drawText(juce::String(lufsInfo.valueText),
+               static_cast<int>(lufsCard.getX() + 12.0f),
+               static_cast<int>(lufsCard.getY() + 23.0f),
+               160,
+               24,
+               juce::Justification::centredLeft);
+
+    ui::drawStatusTag(g,
+                      juce::Rectangle<float>(lufsCard.getX() + 180.0f,
+                                             lufsCard.getY() + 22.0f,
+                                             164.0f,
+                                             22.0f),
+                      juce::String(lufsInfo.statusText),
+                      juce::Colour(lufsInfo.accentHex));
 
     // Empty-state overlay inside list box bounds when 0 tracks connected
     if (trackCount == 0) {

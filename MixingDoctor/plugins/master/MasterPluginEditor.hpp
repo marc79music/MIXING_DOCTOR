@@ -28,6 +28,7 @@ private:
     MasterPluginProcessor& processor_;
     MasterUiSnapshot snapshot_;
     juce::ComboBox groupSelector_;
+    juce::TextButton resetLoudnessButton_{"Reset"};
     juce::ListBox trackList_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MasterPluginEditor)

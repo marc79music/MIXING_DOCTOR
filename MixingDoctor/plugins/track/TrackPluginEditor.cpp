@@ -8,7 +8,7 @@ namespace md::plugin {
 TrackPluginEditor::TrackPluginEditor(TrackPluginProcessor& processor)
     : AudioProcessorEditor(&processor),
       processor_(processor) {
-    setSize(450, 290);
+    setSize(450, 358);
 
     groupSelector_.addItem("Group 1", 1);
     groupSelector_.addItem("Group 2", 2);
@@ -28,6 +28,15 @@ TrackPluginEditor::TrackPluginEditor(TrackPluginProcessor& processor)
         }
     };
     addAndMakeVisible(groupSelector_);
+
+    resetLoudnessButton_.setColour(juce::TextButton::buttonColourId, juce::Colour(ui::kBgInset));
+    resetLoudnessButton_.setColour(juce::TextButton::textColourOffId, juce::Colour(ui::kTextPrimary));
+    resetLoudnessButton_.onClick = [this] {
+        processor_.runtime().resetLoudnessMeasurement();
+        snapshot_ = processor_.runtime().snapshot();
+        repaint();
+    };
+    addAndMakeVisible(resetLoudnessButton_);
 
     snapshot_ = processor_.runtime().snapshot();
     groupSelector_.setSelectedId(std::clamp<int>(snapshot_.sessionGroupId, 1, 4),
@@ -52,6 +61,7 @@ void TrackPluginEditor::timerCallback() {
 
 void TrackPluginEditor::resized() {
     groupSelector_.setBounds(getWidth() - 122, 16, 104, 26);
+    resetLoudnessButton_.setBounds(getWidth() - 88, 283, 62, 24);
 }
 
 void TrackPluginEditor::paint(juce::Graphics& g) {
@@ -66,10 +76,10 @@ void TrackPluginEditor::paint(juce::Graphics& g) {
 
     g.setColour(juce::Colour(ui::kTextSecondary));
     g.setFont(ui::makeFont(11.0f, false, false));
-    g.drawText("Phase 0 Probe  ·  Zero-Latency Transparent Pass-Through",
+    g.drawText("Zero-Latency Transparent Pass-Through  ·  ITU-R BS.1770-4",
                18,
                36,
-               300,
+               310,
                16,
                juce::Justification::centredLeft);
 
@@ -153,7 +163,7 @@ void TrackPluginEditor::paint(juce::Graphics& g) {
                true);
 
     // Signal Activity Card
-    auto cardSig = juce::Rectangle<float>(bounds.getX(), 168.0f, bounds.getWidth(), 82.0f);
+    auto cardSig = juce::Rectangle<float>(bounds.getX(), 166.0f, bounds.getWidth(), 82.0f);
     g.setColour(juce::Colour(ui::kBgPanel));
     g.fillRoundedRectangle(cardSig, 8.0f);
     g.setColour(juce::Colour(ui::kBorderSubtle));
@@ -205,6 +215,41 @@ void TrackPluginEditor::paint(juce::Graphics& g) {
                juce::Justification::centredLeft,
                true);
 
+    // Integrated Loudness (BS.1770-4) Card
+    auto cardLufs = juce::Rectangle<float>(bounds.getX(), 258.0f, bounds.getWidth(), 64.0f);
+    g.setColour(juce::Colour(ui::kBgPanel));
+    g.fillRoundedRectangle(cardLufs, 8.0f);
+    g.setColour(juce::Colour(ui::kBorderSubtle));
+    g.drawRoundedRectangle(cardLufs, 8.0f, 1.0f);
+
+    const ui::LoudnessDisplayInfo lufsInfo = ui::formatLoudnessDisplay(snapshot_.loudness);
+
+    g.setColour(juce::Colour(ui::kTextSecondary));
+    g.setFont(ui::makeFont(11.0f, true, false));
+    g.drawText("INTEGRATED LOUDNESS (LUFS-I)",
+               static_cast<int>(cardLufs.getX() + 12.0f),
+               static_cast<int>(cardLufs.getY() + 8.0f),
+               210,
+               16,
+               juce::Justification::centredLeft);
+
+    g.setColour(juce::Colour(ui::kTextPrimary));
+    g.setFont(ui::makeFont(21.0f, true, true));
+    g.drawText(juce::String(lufsInfo.valueText),
+               static_cast<int>(cardLufs.getX() + 12.0f),
+               static_cast<int>(cardLufs.getY() + 27.0f),
+               154,
+               28,
+               juce::Justification::centredLeft);
+
+    ui::drawStatusTag(g,
+                      juce::Rectangle<float>(cardLufs.getX() + 174.0f,
+                                             cardLufs.getY() + 26.0f,
+                                             164.0f,
+                                             22.0f),
+                      juce::String(lufsInfo.statusText),
+                      juce::Colour(lufsInfo.accentHex));
+
     // Footer socket path
     g.setColour(juce::Colour(ui::kTextMuted));
     g.setFont(ui::makeFont(10.5f, false, true));
@@ -213,7 +258,7 @@ void TrackPluginEditor::paint(juce::Graphics& g) {
                                      : ("Socket: " + juce::String(snapshot_.resolvedSocketPath));
     g.drawText(sockStr,
                static_cast<int>(bounds.getX()),
-               getHeight() - 28,
+               getHeight() - 26,
                static_cast<int>(bounds.getWidth()),
                18,
                juce::Justification::centredLeft,
